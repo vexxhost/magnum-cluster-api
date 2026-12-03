@@ -147,8 +147,7 @@ def test_create_nodegroup_validates_quota_before_creating_server_group(context, 
         "magnum_cluster_api.utils.ensure_worker_server_group",
         side_effect=lambda **_kwargs: order.append("ensure_server_group"),
     )
-    mocker.patch("magnum_cluster_api.sync.ClusterLock.acquire")
-    mocker.patch("magnum_cluster_api.sync.ClusterLock.release")
+    mocker.patch("magnum_cluster_api.sync.ClusterLock")
 
     ubuntu_driver.create_nodegroup(context, cluster, nodegroup)
 
@@ -188,8 +187,7 @@ def test_resize_cluster_validates_worker_quota_before_updating_nodegroup(
     ubuntu_driver._update_nodegroup = mocker.Mock(
         side_effect=lambda *_args: order.append("update_nodegroup")
     )
-    mocker.patch("magnum_cluster_api.sync.ClusterLock.acquire")
-    mocker.patch("magnum_cluster_api.sync.ClusterLock.release")
+    mocker.patch("magnum_cluster_api.sync.ClusterLock")
 
     ubuntu_driver.resize_cluster(context, cluster, None, 3, [], nodegroup)
 
@@ -222,8 +220,7 @@ def test_resize_cluster_does_not_validate_worker_quota_when_scaling_down(
     )
     ubuntu_driver._clear_empty_failure_domains = mocker.Mock()
     ubuntu_driver._update_nodegroup = mocker.Mock()
-    mocker.patch("magnum_cluster_api.sync.ClusterLock.acquire")
-    mocker.patch("magnum_cluster_api.sync.ClusterLock.release")
+    mocker.patch("magnum_cluster_api.sync.ClusterLock")
 
     ubuntu_driver.resize_cluster(context, cluster, None, 2, [], nodegroup)
 
@@ -269,8 +266,7 @@ def test_update_nodegroup_validates_autoscaler_maximum_before_mutating_cluster(
     ubuntu_driver._update_nodegroup = mocker.Mock(
         side_effect=lambda *_args: order.append("update_nodegroup")
     )
-    mocker.patch("magnum_cluster_api.sync.ClusterLock.acquire")
-    mocker.patch("magnum_cluster_api.sync.ClusterLock.release")
+    mocker.patch("magnum_cluster_api.sync.ClusterLock")
 
     ubuntu_driver.update_nodegroup(context, cluster, nodegroup)
 
