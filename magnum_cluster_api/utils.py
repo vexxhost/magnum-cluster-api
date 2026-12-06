@@ -495,14 +495,33 @@ def lookup_image(cli: clients.OpenStackClients, image_ref: str) -> dict:
     return attr_validator.validate_image(cli, image_ref)
 
 
-def validate_cluster(ctx: context.RequestContext, cluster: magnum_objects.Cluster):
+def validate_network_driver(network_driver: str | None):
+    if network_driver not in ["cilium", "calico"]:
+        raise mcapi_exceptions.UnsupportedCNI()
+
+
+def validate_kube_tag(labels: dict | None):
+    if not (labels or {}).get("kube_tag"):
+        raise mcapi_exceptions.KubeTagRequired()
+
+
+def validate_cluster(
+    ctx: context.RequestContext,
+    cluster: magnum_objects.Cluster,
+    master_count: int | None = None,
+):
     # Check network driver
-    if cluster.cluster_template.network_driver not in ["cilium", "calico"]:
-        raise mcapi_exceptions.UnsupportedCNI
+    validate_network_driver(cluster.cluster_template.network_driver)
+
+    # Check required kube_tag label
+    validate_kube_tag(cluster.labels)
 
     # Check master count
-    if (cluster.master_count % 2) == 0:
-        raise mcapi_exceptions.ClusterMasterCountEven
+    effective_master_count = (
+        cluster.master_count if master_count is None else master_count
+    )
+    if (effective_master_count % 2) == 0 or effective_master_count < 1:
+        raise mcapi_exceptions.ClusterMasterCountEven()
 
     # Check if fixed_network exists
     if cluster.fixed_network:

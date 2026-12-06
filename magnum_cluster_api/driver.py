@@ -469,6 +469,47 @@ class BaseDriver(driver.Driver):
         if node_count % 2 == 0 or node_count < 1:
             raise magnum_exception.MasterNGSizeInvalid(requested_size=node_count)
 
+    def validate_cluster_template_create(
+        self, context, cluster_template: magnum_objects.ClusterTemplate
+    ):
+        utils.validate_network_driver(cluster_template.network_driver)
+
+    def validate_cluster_template_update(
+        self,
+        context,
+        cluster_template: magnum_objects.ClusterTemplate,
+        changed_fields: set[str],
+    ):
+        if "network_driver" in changed_fields:
+            utils.validate_network_driver(cluster_template.network_driver)
+
+    def validate_cluster_create(
+        self,
+        context,
+        cluster: magnum_objects.Cluster,
+        master_count: int | None = None,
+        node_count: int | None = None,
+    ):
+        utils.validate_cluster(context, cluster, master_count=master_count)
+
+    def validate_cluster_upgrade(
+        self,
+        context,
+        cluster: magnum_objects.Cluster,
+        cluster_template: magnum_objects.ClusterTemplate,
+        max_batch_size,
+        nodegroup: magnum_objects.NodeGroup,
+    ):
+        utils.validate_kube_tag(cluster_template.labels)
+
+    def validate_nodegroup_create(
+        self,
+        context,
+        cluster: magnum_objects.Cluster,
+        nodegroup: magnum_objects.NodeGroup,
+    ):
+        utils.validate_nodegroup(nodegroup)
+
     @cluster_lock_wrapper
     def create_nodegroup(
         self,

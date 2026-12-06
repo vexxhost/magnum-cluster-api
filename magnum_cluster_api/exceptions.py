@@ -53,12 +53,16 @@ class ClusterAPIReconcileTimeout(Exception):
     pass
 
 
-class ClusterMasterCountEven(Exception):
-    pass
+class ClusterMasterCountEven(exception.Invalid):
+    message = _("Cluster master count must be an odd number.")
 
 
-class UnsupportedCNI(Exception):
-    pass
+class UnsupportedCNI(exception.InvalidParameterValue):
+    message = _("Unsupported network driver; expected 'calico' or 'cilium'.")
+
+
+class KubeTagRequired(exception.InvalidParameterValue):
+    message = _("The 'kube_tag' label is required.")
 
 
 class MachineInvalidName(exception.InvalidName):

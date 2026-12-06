@@ -27,7 +27,7 @@ from oslo_serialization import base64, jsonutils  # type: ignore
 from oslo_utils import uuidutils  # type: ignore
 from responses import matchers
 
-from magnum_cluster_api import driver, objects, resources
+from magnum_cluster_api import driver, exceptions, objects, resources
 
 
 def test_base_driver_does_not_need_trust():
@@ -645,3 +645,46 @@ class TestDriver:
                     self.node_group.destroy.assert_called_once()
                 else:
                     self.node_group.destroy.assert_not_called()
+
+
+def test_driver_api_validation_hooks(mocker):
+    drv = driver.UbuntuDriver.__new__(driver.UbuntuDriver)
+    ctx = mocker.Mock()
+
+    ct = mocker.Mock(network_driver="calico", labels={"kube_tag": "v1.31.0"})
+    drv.validate_cluster_template_create(ctx, ct)
+    drv.validate_cluster_template_update(ctx, ct, {"name"})
+    drv.validate_cluster_template_update(ctx, ct, {"network_driver"})
+
+    bad_ct = mocker.Mock(network_driver="flannel", labels={})
+    with pytest.raises(exceptions.UnsupportedCNI):
+        drv.validate_cluster_template_create(ctx, bad_ct)
+    with pytest.raises(exceptions.UnsupportedCNI):
+        drv.validate_cluster_template_update(ctx, bad_ct, {"network_driver"})
+    # Unchanged network_driver is not re-validated on update
+    drv.validate_cluster_template_update(ctx, bad_ct, {"name"})
+
+    cluster = mocker.Mock()
+    cluster.cluster_template.network_driver = "cilium"
+    cluster.labels = {"kube_tag": "v1.31.0"}
+    cluster.master_count = 0
+    cluster.fixed_network = None
+    cluster.fixed_subnet = None
+    drv.validate_cluster_create(ctx, cluster, master_count=3, node_count=2)
+
+    cluster.labels = {}
+    with pytest.raises(exceptions.KubeTagRequired):
+        drv.validate_cluster_create(ctx, cluster, master_count=1, node_count=1)
+
+    ng = mocker.Mock(name="valid-pool")
+    ng.name = "valid-pool"
+    drv.validate_nodegroup_create(ctx, cluster, ng)
+    drv.validate_cluster_upgrade(ctx, cluster, ct, 1, ng)
+
+    with pytest.raises(exceptions.KubeTagRequired):
+        drv.validate_cluster_upgrade(ctx, cluster, bad_ct, 1, ng)
+
+    bad_ng = mocker.Mock()
+    bad_ng.name = "Invalid_Name"
+    with pytest.raises(exceptions.MachineInvalidName):
+        drv.validate_nodegroup_create(ctx, cluster, bad_ng)
