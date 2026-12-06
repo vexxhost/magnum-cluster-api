@@ -655,6 +655,18 @@ def test_driver_api_validation_hooks(mocker):
     drv.validate_cluster_template_create(ctx, ct)
     drv.validate_cluster_template_update(ctx, ct, {"name"})
     drv.validate_cluster_template_update(ctx, ct, {"network_driver"})
+    drv.validate_cluster_template_update(ctx, ct, {"labels"})
+
+    # Omitting kube_tag on a template is allowed (may be supplied at cluster create)
+    ct_no_tag = mocker.Mock(network_driver="calico", labels={})
+    drv.validate_cluster_template_create(ctx, ct_no_tag)
+
+    # Malformed kube_tag on a template is rejected immediately
+    ct_bad_tag = mocker.Mock(network_driver="calico", labels={"kube_tag": "1.31.0"})
+    with pytest.raises(exceptions.InvalidKubeTag):
+        drv.validate_cluster_template_create(ctx, ct_bad_tag)
+    with pytest.raises(exceptions.InvalidKubeTag):
+        drv.validate_cluster_template_update(ctx, ct_bad_tag, {"labels"})
 
     bad_ct = mocker.Mock(network_driver="flannel", labels={})
     with pytest.raises(exceptions.UnsupportedCNI):
@@ -676,6 +688,10 @@ def test_driver_api_validation_hooks(mocker):
     with pytest.raises(exceptions.KubeTagRequired):
         drv.validate_cluster_create(ctx, cluster, master_count=1, node_count=1)
 
+    cluster.labels = {"kube_tag": "not-a-semver"}
+    with pytest.raises(exceptions.InvalidKubeTag):
+        drv.validate_cluster_create(ctx, cluster, master_count=1, node_count=1)
+
     ng = mocker.Mock(name="valid-pool")
     ng.name = "valid-pool"
     drv.validate_nodegroup_create(ctx, cluster, ng)
@@ -684,7 +700,31 @@ def test_driver_api_validation_hooks(mocker):
     with pytest.raises(exceptions.KubeTagRequired):
         drv.validate_cluster_upgrade(ctx, cluster, bad_ct, 1, ng)
 
+    with pytest.raises(exceptions.InvalidKubeTag):
+        drv.validate_cluster_upgrade(ctx, cluster, ct_bad_tag, 1, ng)
+
     bad_ng = mocker.Mock()
     bad_ng.name = "Invalid_Name"
     with pytest.raises(exceptions.MachineInvalidName):
         drv.validate_nodegroup_create(ctx, cluster, bad_ng)
+
+
+def test_delete_cluster_without_kube_tag_skips_rust_driver(mocker):
+    drv = driver.UbuntuDriver.__new__(driver.UbuntuDriver)
+    drv.k8s_api = mocker.Mock()
+    drv.rust_driver = mocker.Mock()
+    drv._kube_client = mocker.Mock()
+
+    mocker.patch("magnum_cluster_api.sync.ClusterLock")
+    mocker.patch("magnum_cluster_api.utils.delete_loadbalancers")
+    mock_cluster_res = mocker.patch("magnum_cluster_api.resources.Cluster")
+    mock_autoscaler = mocker.patch(
+        "magnum_cluster_api.resources.ClusterAutoscalerHelmRelease"
+    )
+
+    cluster = mocker.Mock(uuid="cluster-uuid", stack_id="kube-abcde", labels={})
+    drv.delete_cluster(mocker.Mock(), cluster)
+
+    drv.rust_driver.delete_cluster.assert_not_called()
+    mock_cluster_res.return_value.delete.assert_called_once_with()
+    mock_autoscaler.return_value.delete.assert_called_once_with()

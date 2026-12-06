@@ -62,7 +62,17 @@ class UnsupportedCNI(exception.InvalidParameterValue):
 
 
 class KubeTagRequired(exception.InvalidParameterValue):
-    message = _("The 'kube_tag' label is required.")
+    message = _(
+        "Cluster label 'kube_tag' is required and must match the Kubernetes "
+        "version of the cluster image (e.g. --labels kube_tag=v1.35.5)."
+    )
+
+
+class InvalidKubeTag(exception.InvalidParameterValue):
+    message = _(
+        "Invalid 'kube_tag' label '%(kube_tag)s': expected a semantic version "
+        "prefixed with 'v' (e.g. v1.35.5)."
+    )
 
 
 class MachineInvalidName(exception.InvalidName):

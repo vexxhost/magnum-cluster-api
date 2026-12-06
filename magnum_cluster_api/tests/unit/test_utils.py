@@ -606,8 +606,9 @@ def test_validate_network_driver_unsupported(network_driver):
     assert exc_info.value.code == 400
 
 
-def test_validate_kube_tag_present():
-    utils.validate_kube_tag({"kube_tag": "v1.31.0"})
+@pytest.mark.parametrize("kube_tag", ["v1.31.0", "v1.35.5", "v1.36.0-rc.1"])
+def test_validate_kube_tag_present(kube_tag):
+    assert utils.validate_kube_tag({"kube_tag": kube_tag}) == kube_tag
 
 
 @pytest.mark.parametrize("labels", [None, {}, {"kube_tag": ""}])
@@ -615,6 +616,16 @@ def test_validate_kube_tag_missing(labels):
     with pytest.raises(exceptions.KubeTagRequired) as exc_info:
         utils.validate_kube_tag(labels)
     assert exc_info.value.code == 400
+    assert utils.validate_kube_tag(labels, required=False) is None
+
+
+@pytest.mark.parametrize("kube_tag", ["1.31.0", "v1.31", "not-a-semver", "vfoo", 123])
+def test_validate_kube_tag_invalid(kube_tag):
+    with pytest.raises(exceptions.InvalidKubeTag) as exc_info:
+        utils.validate_kube_tag({"kube_tag": kube_tag})
+    assert exc_info.value.code == 400
+    with pytest.raises(exceptions.InvalidKubeTag):
+        utils.validate_kube_tag({"kube_tag": kube_tag}, required=False)
 
 
 def test_validate_cluster_uses_explicit_master_count(mocker):

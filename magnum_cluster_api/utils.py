@@ -23,6 +23,7 @@ import time
 import typing
 
 import pykube  # type: ignore
+import semver
 import shortuuid
 import yaml
 from magnum import objects as magnum_objects  # type: ignore
@@ -500,9 +501,19 @@ def validate_network_driver(network_driver: str | None):
         raise mcapi_exceptions.UnsupportedCNI()
 
 
-def validate_kube_tag(labels: dict | None):
-    if not (labels or {}).get("kube_tag"):
-        raise mcapi_exceptions.KubeTagRequired()
+def validate_kube_tag(labels: dict | None, required: bool = True) -> str | None:
+    kube_tag = (labels or {}).get("kube_tag")
+    if not kube_tag:
+        if required:
+            raise mcapi_exceptions.KubeTagRequired()
+        return None
+    if not isinstance(kube_tag, str) or not kube_tag.startswith("v"):
+        raise mcapi_exceptions.InvalidKubeTag(kube_tag=kube_tag)
+    try:
+        semver.VersionInfo.parse(kube_tag[1:])
+    except ValueError:
+        raise mcapi_exceptions.InvalidKubeTag(kube_tag=kube_tag)
+    return kube_tag
 
 
 def validate_cluster(

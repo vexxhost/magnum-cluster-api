@@ -36,6 +36,40 @@ if [[ "${KUBELET_SERVING_CERT_VERIFICATION,,}" == "true" ]]; then
   CLUSTER_LABELS+=(--label kubelet_serving_cert_verification_enabled=true)
 fi
 
+# Verify synchronous API-level driver validation rejects missing or bad kube_tag
+openstack coe cluster template create \
+    --image $(openstack image show ${IMAGE_NAME} -c id -f value) \
+    --external-network public \
+    --dns-nameserver ${DNS_NAMESERVER} \
+    --master-lb-enabled \
+    --master-flavor m1.large \
+    --flavor m1.large \
+    --network-driver ${NETWORK_DRIVER} \
+    --docker-storage-driver overlay2 \
+    --coe kubernetes \
+    k8s-no-kube-tag
+
+if openstack coe cluster create \
+    --cluster-template $(openstack coe cluster template show -c uuid -f value k8s-no-kube-tag) \
+    --master-count 1 \
+    --node-count 1 \
+    k8s-invalid-missing-kube-tag; then
+  echo "Expected cluster create without kube_tag to be rejected synchronously"
+  exit 1
+fi
+
+if openstack coe cluster create \
+    --cluster-template $(openstack coe cluster template show -c uuid -f value k8s-no-kube-tag) \
+    --master-count 1 \
+    --node-count 1 \
+    --labels kube_tag=not-a-semver \
+    k8s-invalid-bad-kube-tag; then
+  echo "Expected cluster create with invalid kube_tag to be rejected synchronously"
+  exit 1
+fi
+
+openstack coe cluster template delete k8s-no-kube-tag
+
 # Create cluster template
 openstack coe cluster template create \
     --image $(openstack image show ${IMAGE_NAME} -c id -f value) \

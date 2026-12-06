@@ -81,9 +81,9 @@ class BaseDriver(driver.Driver):
         cluster.stack_id = utils.generate_cluster_api_name(self.k8s_api)
         cluster.save()
 
-        self.rust_driver.create_cluster(cluster)
-
         utils.validate_cluster(context, cluster)
+
+        self.rust_driver.create_cluster(cluster)
 
         return self._create_cluster(context, cluster)
 
@@ -454,7 +454,8 @@ class BaseDriver(driver.Driver):
         #               https://github.com/kubernetes-sigs/cluster-api-provider-openstack/pull/990
         utils.delete_loadbalancers(context, cluster)
 
-        self.rust_driver.delete_cluster(cluster)
+        if cluster.labels.get("kube_tag"):
+            self.rust_driver.delete_cluster(cluster)
         resources.Cluster(
             context,
             self.kube_client,
@@ -473,6 +474,7 @@ class BaseDriver(driver.Driver):
         self, context, cluster_template: magnum_objects.ClusterTemplate
     ):
         utils.validate_network_driver(cluster_template.network_driver)
+        utils.validate_kube_tag(cluster_template.labels, required=False)
 
     def validate_cluster_template_update(
         self,
@@ -482,6 +484,8 @@ class BaseDriver(driver.Driver):
     ):
         if "network_driver" in changed_fields:
             utils.validate_network_driver(cluster_template.network_driver)
+        if "labels" in changed_fields:
+            utils.validate_kube_tag(cluster_template.labels, required=False)
 
     def validate_cluster_create(
         self,
