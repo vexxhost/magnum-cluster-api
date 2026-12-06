@@ -648,7 +648,11 @@ class TestDriver:
 
 
 def test_driver_api_validation_hooks(mocker):
-    drv = driver.UbuntuDriver.__new__(driver.UbuntuDriver)
+    # Instantiating the driver directly in magnum-api must not touch Kubernetes
+    mock_pykube = mocker.patch("magnum_cluster_api.clients.get_pykube_api")
+    mock_rust_cls = mocker.patch("magnum_cluster_api.magnum_cluster_api.Driver")
+
+    drv = driver.UbuntuDriver()
     ctx = mocker.Mock()
 
     ct = mocker.Mock(network_driver="calico", labels={"kube_tag": "v1.31.0"})
@@ -656,6 +660,7 @@ def test_driver_api_validation_hooks(mocker):
     drv.validate_cluster_template_update(ctx, ct, {"name"})
     drv.validate_cluster_template_update(ctx, ct, {"network_driver"})
     drv.validate_cluster_template_update(ctx, ct, {"labels"})
+    drv.validate_cluster_template_update(ctx, ct, {"driver"})
 
     # Omitting kube_tag on a template is allowed (may be supplied at cluster create)
     ct_no_tag = mocker.Mock(network_driver="calico", labels={})
@@ -667,13 +672,17 @@ def test_driver_api_validation_hooks(mocker):
         drv.validate_cluster_template_create(ctx, ct_bad_tag)
     with pytest.raises(exceptions.InvalidKubeTag):
         drv.validate_cluster_template_update(ctx, ct_bad_tag, {"labels"})
+    with pytest.raises(exceptions.InvalidKubeTag):
+        drv.validate_cluster_template_update(ctx, ct_bad_tag, {"driver"})
 
     bad_ct = mocker.Mock(network_driver="flannel", labels={})
     with pytest.raises(exceptions.UnsupportedCNI):
         drv.validate_cluster_template_create(ctx, bad_ct)
     with pytest.raises(exceptions.UnsupportedCNI):
         drv.validate_cluster_template_update(ctx, bad_ct, {"network_driver"})
-    # Unchanged network_driver is not re-validated on update
+    with pytest.raises(exceptions.UnsupportedCNI):
+        drv.validate_cluster_template_update(ctx, bad_ct, {"driver"})
+    # Unchanged network_driver/driver is not re-validated on update
     drv.validate_cluster_template_update(ctx, bad_ct, {"name"})
 
     cluster = mocker.Mock()
@@ -692,7 +701,7 @@ def test_driver_api_validation_hooks(mocker):
     with pytest.raises(exceptions.InvalidKubeTag):
         drv.validate_cluster_create(ctx, cluster, master_count=1, node_count=1)
 
-    ng = mocker.Mock(name="valid-pool")
+    ng = mocker.Mock()
     ng.name = "valid-pool"
     drv.validate_nodegroup_create(ctx, cluster, ng)
     drv.validate_cluster_upgrade(ctx, cluster, ct, 1, ng)
@@ -703,14 +712,44 @@ def test_driver_api_validation_hooks(mocker):
     with pytest.raises(exceptions.InvalidKubeTag):
         drv.validate_cluster_upgrade(ctx, cluster, ct_bad_tag, 1, ng)
 
-    bad_ng = mocker.Mock()
-    bad_ng.name = "Invalid_Name"
-    with pytest.raises(exceptions.MachineInvalidName):
-        drv.validate_nodegroup_create(ctx, cluster, bad_ng)
+    bad_cni_ct = mocker.Mock(network_driver="flannel", labels={"kube_tag": "v1.31.0"})
+    with pytest.raises(exceptions.UnsupportedCNI):
+        drv.validate_cluster_upgrade(ctx, cluster, bad_cni_ct, 1, ng)
+
+    for bad_name in ("Invalid_Name", "invalid_name"):
+        bad_ng = mocker.Mock()
+        bad_ng.name = bad_name
+        with pytest.raises(exceptions.MachineInvalidName):
+            drv.validate_nodegroup_create(ctx, cluster, bad_ng)
+
+    mock_pykube.assert_not_called()
+    mock_rust_cls.assert_not_called()
 
 
-def test_delete_cluster_without_kube_tag_skips_rust_driver(mocker):
-    drv = driver.UbuntuDriver.__new__(driver.UbuntuDriver)
+def test_create_cluster_validates_before_saving_stack_id(mocker):
+    drv = driver.UbuntuDriver()
+    drv.k8s_api = mocker.Mock()
+    drv.rust_driver = mocker.Mock()
+
+    mock_gen_name = mocker.patch("magnum_cluster_api.utils.generate_cluster_api_name")
+    cluster = mocker.Mock()
+    cluster.cluster_template.network_driver = "calico"
+    cluster.labels = {}
+    cluster.master_count = 1
+    cluster.fixed_network = None
+    cluster.fixed_subnet = None
+
+    with pytest.raises(exceptions.KubeTagRequired):
+        drv.create_cluster(mocker.Mock(), cluster, 60)
+
+    mock_gen_name.assert_not_called()
+    cluster.save.assert_not_called()
+    drv.rust_driver.create_cluster.assert_not_called()
+
+
+@pytest.mark.parametrize("labels", [None, {}])
+def test_delete_cluster_without_kube_tag_skips_rust_driver(mocker, labels):
+    drv = driver.UbuntuDriver()
     drv.k8s_api = mocker.Mock()
     drv.rust_driver = mocker.Mock()
     drv._kube_client = mocker.Mock()
@@ -722,9 +761,73 @@ def test_delete_cluster_without_kube_tag_skips_rust_driver(mocker):
         "magnum_cluster_api.resources.ClusterAutoscalerHelmRelease"
     )
 
-    cluster = mocker.Mock(uuid="cluster-uuid", stack_id="kube-abcde", labels={})
+    cluster = mocker.Mock(uuid="cluster-uuid", stack_id="kube-abcde", labels=labels)
     drv.delete_cluster(mocker.Mock(), cluster)
 
     drv.rust_driver.delete_cluster.assert_not_called()
     mock_cluster_res.return_value.delete.assert_called_once_with()
     mock_autoscaler.return_value.delete.assert_called_once_with()
+
+
+def test_delete_cluster_with_kube_tag_calls_rust_driver(mocker):
+    drv = driver.UbuntuDriver()
+    drv.k8s_api = mocker.Mock()
+    drv.rust_driver = mocker.Mock()
+    drv._kube_client = mocker.Mock()
+
+    mocker.patch("magnum_cluster_api.sync.ClusterLock")
+    mocker.patch("magnum_cluster_api.utils.delete_loadbalancers")
+    mocker.patch("magnum_cluster_api.resources.Cluster")
+    mocker.patch("magnum_cluster_api.resources.ClusterAutoscalerHelmRelease")
+
+    cluster = mocker.Mock(
+        uuid="cluster-uuid", stack_id="kube-abcde", labels={"kube_tag": "v1.31.0"}
+    )
+    drv.delete_cluster(mocker.Mock(), cluster)
+
+    drv.rust_driver.delete_cluster.assert_called_once_with(cluster)
+
+
+def test_upgrade_cluster_validates_before_mutating_nodegroups(mocker):
+    drv = driver.UbuntuDriver()
+    drv.k8s_api = mocker.Mock()
+    drv.rust_driver = mocker.Mock()
+
+    mocker.patch("magnum_cluster_api.sync.ClusterLock")
+    ng = mocker.Mock()
+    cluster = mocker.Mock(uuid="cluster-uuid", labels={"kube_tag": "v1.31.0"})
+    cluster.nodegroups = [ng]
+    bad_ct = mocker.Mock(network_driver="calico", labels={})
+
+    with pytest.raises(exceptions.KubeTagRequired):
+        drv.upgrade_cluster(mocker.Mock(), cluster, bad_ct, 1, ng)
+
+    bad_tag_ct = mocker.Mock(network_driver="calico", labels={"kube_tag": "1.31.0"})
+    with pytest.raises(exceptions.InvalidKubeTag):
+        drv.upgrade_cluster(mocker.Mock(), cluster, bad_tag_ct, 1, ng)
+
+    bad_cni_ct = mocker.Mock(network_driver="flannel", labels={"kube_tag": "v1.31.0"})
+    with pytest.raises(exceptions.UnsupportedCNI):
+        drv.upgrade_cluster(mocker.Mock(), cluster, bad_cni_ct, 1, ng)
+
+    ng.save.assert_not_called()
+    drv.rust_driver.upgrade_cluster.assert_not_called()
+
+
+def test_driver_lazy_client_initialization_and_new(mocker):
+    mock_pykube = mocker.patch(
+        "magnum_cluster_api.clients.get_pykube_api", return_value=mock.sentinel.k8s
+    )
+    mock_rust_cls = mocker.patch(
+        "magnum_cluster_api.magnum_cluster_api.Driver",
+        return_value=mock.sentinel.rust,
+    )
+    mocker.patch("magnum_cluster_api.utils.tpool_wrap", side_effect=lambda obj: obj)
+
+    drv = driver.UbuntuDriver.__new__(driver.UbuntuDriver)
+    assert drv.k8s_api is mock.sentinel.k8s
+    assert drv.k8s_api is mock.sentinel.k8s
+    assert drv.rust_driver is mock.sentinel.rust
+    assert drv.rust_driver is mock.sentinel.rust
+    mock_pykube.assert_called_once_with()
+    mock_rust_cls.assert_called_once_with("magnum-system")

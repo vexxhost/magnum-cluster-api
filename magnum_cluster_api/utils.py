@@ -498,16 +498,20 @@ def lookup_image(cli: clients.OpenStackClients, image_ref: str) -> dict:
 
 def validate_network_driver(network_driver: str | None):
     if network_driver not in ["cilium", "calico"]:
-        raise mcapi_exceptions.UnsupportedCNI()
+        raise mcapi_exceptions.UnsupportedCNI(network_driver=network_driver)
 
 
 def validate_kube_tag(labels: dict | None, required: bool = True) -> str | None:
     kube_tag = (labels or {}).get("kube_tag")
-    if not kube_tag:
+    if kube_tag is None or kube_tag == "":
         if required:
             raise mcapi_exceptions.KubeTagRequired()
         return None
-    if not isinstance(kube_tag, str) or not kube_tag.startswith("v"):
+    if (
+        not isinstance(kube_tag, str)
+        or kube_tag != kube_tag.strip()
+        or not kube_tag.startswith("v")
+    ):
         raise mcapi_exceptions.InvalidKubeTag(kube_tag=kube_tag)
     try:
         semver.VersionInfo.parse(kube_tag[1:])
@@ -563,7 +567,7 @@ def validate_cluster(
 
 def validate_nodegroup_name(nodegroup: magnum_objects.NodeGroup):
     # Machine requires a lowercase RFC 1123 subdomain name.
-    rgx = "[a-z0-9]([-a-z0-9]*[a-z0-9])?(.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*"
+    rgx = r"[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*"
     if re.fullmatch(rgx, nodegroup.name) is None:
         raise mcapi_exceptions.MachineInvalidName(name=nodegroup.name)
 
