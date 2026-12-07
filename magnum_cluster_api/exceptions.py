@@ -53,12 +53,31 @@ class ClusterAPIReconcileTimeout(Exception):
     pass
 
 
-class ClusterMasterCountEven(Exception):
-    pass
+class ClusterMasterCountEven(exception.Invalid):
+    message = _("Cluster master count must be a positive odd number.")
 
 
-class UnsupportedCNI(Exception):
-    pass
+class UnsupportedCNI(exception.InvalidParameterValue):
+    message = _(
+        "Unsupported network driver; expected 'calico' or 'cilium' "
+        "(got '%(network_driver)s')."
+    )
+
+
+class KubeTagRequired(exception.InvalidParameterValue):
+    message = _(
+        "Cluster label 'kube_tag' is required. "
+        "Set it to match the Kubernetes version of the cluster image, "
+        "such as --labels kube_tag=v1.35.5."
+    )
+
+
+class InvalidKubeTag(exception.InvalidParameterValue):
+    message = _(
+        "Invalid 'kube_tag' label. "
+        "Got '%(kube_tag)s'; expected a semantic version prefixed with 'v', "
+        "such as v1.35.5."
+    )
 
 
 class MachineInvalidName(exception.InvalidName):

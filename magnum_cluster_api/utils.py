@@ -23,6 +23,7 @@ import time
 import typing
 
 import pykube  # type: ignore
+import semver
 import shortuuid
 import yaml
 from magnum import objects as magnum_objects  # type: ignore
@@ -495,14 +496,47 @@ def lookup_image(cli: clients.OpenStackClients, image_ref: str) -> dict:
     return attr_validator.validate_image(cli, image_ref)
 
 
-def validate_cluster(ctx: context.RequestContext, cluster: magnum_objects.Cluster):
+def validate_network_driver(network_driver: str | None):
+    if network_driver not in ["cilium", "calico"]:
+        raise mcapi_exceptions.UnsupportedCNI(network_driver=network_driver)
+
+
+def validate_kube_tag(labels: dict | None, required: bool = True) -> str | None:
+    kube_tag = (labels or {}).get("kube_tag")
+    if kube_tag is None or kube_tag == "":
+        if required:
+            raise mcapi_exceptions.KubeTagRequired()
+        return None
+    if (
+        not isinstance(kube_tag, str)
+        or kube_tag != kube_tag.strip()
+        or not kube_tag.startswith("v")
+    ):
+        raise mcapi_exceptions.InvalidKubeTag(kube_tag=kube_tag)
+    try:
+        semver.VersionInfo.parse(kube_tag[1:])
+    except ValueError:
+        raise mcapi_exceptions.InvalidKubeTag(kube_tag=kube_tag)
+    return kube_tag
+
+
+def validate_cluster(
+    ctx: context.RequestContext,
+    cluster: magnum_objects.Cluster,
+    master_count: int | None = None,
+):
     # Check network driver
-    if cluster.cluster_template.network_driver not in ["cilium", "calico"]:
-        raise mcapi_exceptions.UnsupportedCNI
+    validate_network_driver(cluster.cluster_template.network_driver)
+
+    # Check required kube_tag label
+    validate_kube_tag(cluster.labels)
 
     # Check master count
-    if (cluster.master_count % 2) == 0:
-        raise mcapi_exceptions.ClusterMasterCountEven
+    effective_master_count = (
+        cluster.master_count if master_count is None else master_count
+    )
+    if (effective_master_count % 2) == 0 or effective_master_count < 1:
+        raise mcapi_exceptions.ClusterMasterCountEven()
 
     # Check if fixed_network exists
     if cluster.fixed_network:
@@ -533,7 +567,7 @@ def validate_cluster(ctx: context.RequestContext, cluster: magnum_objects.Cluste
 
 def validate_nodegroup_name(nodegroup: magnum_objects.NodeGroup):
     # Machine requires a lowercase RFC 1123 subdomain name.
-    rgx = "[a-z0-9]([-a-z0-9]*[a-z0-9])?(.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*"
+    rgx = r"[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*"
     if re.fullmatch(rgx, nodegroup.name) is None:
         raise mcapi_exceptions.MachineInvalidName(name=nodegroup.name)
 

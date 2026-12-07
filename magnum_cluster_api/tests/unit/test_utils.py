@@ -592,3 +592,108 @@ def test_tpool_wrap_eventlet_not_imported(mocker):
     sys.modules.pop("eventlet.patcher", None)
 
     assert utils.tpool_wrap(mock.sentinel.obj) is mock.sentinel.obj
+
+
+@pytest.mark.parametrize("network_driver", ["calico", "cilium"])
+def test_validate_network_driver_supported(network_driver):
+    utils.validate_network_driver(network_driver)
+
+
+@pytest.mark.parametrize("network_driver", ["flannel", None, ""])
+def test_validate_network_driver_unsupported(network_driver):
+    with pytest.raises(exceptions.UnsupportedCNI) as exc_info:
+        utils.validate_network_driver(network_driver)
+    assert exc_info.value.code == 400
+
+
+@pytest.mark.parametrize(
+    "kube_tag", ["v1.31.0", "v1.35.5", "v1.36.0-rc.1", "v1.31.0+k3s1"]
+)
+def test_validate_kube_tag_present(kube_tag):
+    assert utils.validate_kube_tag({"kube_tag": kube_tag}) == kube_tag
+
+
+@pytest.mark.parametrize("labels", [None, {}, {"kube_tag": ""}, {"kube_tag": None}])
+def test_validate_kube_tag_missing(labels):
+    with pytest.raises(exceptions.KubeTagRequired) as exc_info:
+        utils.validate_kube_tag(labels)
+    assert exc_info.value.code == 400
+    assert (
+        str(exc_info.value).split(".", 1)[0] == "Cluster label 'kube_tag' is required"
+    )
+    assert utils.validate_kube_tag(labels, required=False) is None
+
+
+@pytest.mark.parametrize(
+    "kube_tag",
+    [
+        "1.31.0",
+        "v1.31",
+        "not-a-semver",
+        "vfoo",
+        " ",
+        " v1.31.0",
+        "v1.31.0\n",
+        0,
+        False,
+        123,
+    ],
+)
+def test_validate_kube_tag_invalid(kube_tag):
+    with pytest.raises(exceptions.InvalidKubeTag) as exc_info:
+        utils.validate_kube_tag({"kube_tag": kube_tag})
+    assert exc_info.value.code == 400
+    assert str(exc_info.value).split(".", 1)[0] == "Invalid 'kube_tag' label"
+    with pytest.raises(exceptions.InvalidKubeTag):
+        utils.validate_kube_tag({"kube_tag": kube_tag}, required=False)
+
+
+def test_validate_cluster_uses_explicit_master_count(mocker):
+    ctx = mocker.Mock()
+    cluster = mock.Mock()
+    cluster.cluster_template.network_driver = "calico"
+    cluster.labels = {"kube_tag": "v1.31.0"}
+    cluster.master_count = 0
+    cluster.fixed_network = None
+    cluster.fixed_subnet = None
+
+    utils.validate_cluster(ctx, cluster, master_count=3)
+
+    for bad_count in (0, -1, 2):
+        with pytest.raises(exceptions.ClusterMasterCountEven) as exc_info:
+            utils.validate_cluster(ctx, cluster, master_count=bad_count)
+        assert exc_info.value.code == 400
+
+    cluster.master_count = 1
+    utils.validate_cluster(ctx, cluster)
+
+
+def test_validate_cluster_missing_kube_tag(mocker):
+    ctx = mocker.Mock()
+    cluster = mock.Mock()
+    cluster.cluster_template.network_driver = "cilium"
+    cluster.labels = {}
+    cluster.master_count = 1
+    cluster.fixed_network = None
+    cluster.fixed_subnet = None
+
+    with pytest.raises(exceptions.KubeTagRequired):
+        utils.validate_cluster(ctx, cluster, master_count=1)
+
+
+@pytest.mark.parametrize("name", ["default-worker", "pool.1", "a"])
+def test_validate_nodegroup_name_valid(name):
+    ng = mock.Mock()
+    ng.name = name
+    utils.validate_nodegroup_name(ng)
+
+
+@pytest.mark.parametrize(
+    "name", ["Invalid_Name", "invalid_name", "a@b", "-bad", "bad-"]
+)
+def test_validate_nodegroup_name_invalid(name):
+    ng = mock.Mock()
+    ng.name = name
+    with pytest.raises(exceptions.MachineInvalidName) as exc_info:
+        utils.validate_nodegroup_name(ng)
+    assert exc_info.value.code == 400

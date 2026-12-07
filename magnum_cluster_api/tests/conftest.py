@@ -50,14 +50,14 @@ def mock_cluster_lock(session_mocker):
     session_mocker.patch("magnum_cluster_api.sync.ClusterLock.release")
 
 
-@pytest.fixture(scope="session")
-def mock_validate_cluster(session_mocker):
-    session_mocker.patch("magnum_cluster_api.utils.validate_cluster")
+@pytest.fixture()
+def mock_validate_cluster(mocker):
+    mocker.patch("magnum_cluster_api.utils.validate_cluster")
 
 
-@pytest.fixture(scope="session")
-def mock_validate_nodegroup(session_mocker):
-    session_mocker.patch("magnum_cluster_api.utils.validate_nodegroup")
+@pytest.fixture()
+def mock_validate_nodegroup(mocker):
+    mocker.patch("magnum_cluster_api.utils.validate_nodegroup")
 
 
 @pytest.fixture()
@@ -191,6 +191,7 @@ def cluster_template(context, image, kube_tag):
         master_flavor_id=uuidutils.generate_uuid(),
         flavor_id=uuidutils.generate_uuid(),
         cluster_distro="ubuntu",
+        network_driver="calico",
         labels={"kube_tag": kube_tag},
     )
     cluster_template.save = mock.MagicMock()

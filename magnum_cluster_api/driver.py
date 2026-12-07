@@ -47,8 +47,30 @@ class BaseDriver(driver.Driver):
     needs_trust = False
 
     def __init__(self):
-        self.k8s_api = clients.get_pykube_api()
-        self.rust_driver = utils.tpool_wrap(magnum_cluster_api.Driver("magnum-system"))
+        self._k8s_api = None
+        self._rust_driver = None
+
+    @property
+    def k8s_api(self):
+        if getattr(self, "_k8s_api", None) is None:
+            self._k8s_api = clients.get_pykube_api()
+        return self._k8s_api
+
+    @k8s_api.setter
+    def k8s_api(self, value):
+        self._k8s_api = value
+
+    @property
+    def rust_driver(self):
+        if getattr(self, "_rust_driver", None) is None:
+            self._rust_driver = utils.tpool_wrap(
+                magnum_cluster_api.Driver("magnum-system")
+            )
+        return self._rust_driver
+
+    @rust_driver.setter
+    def rust_driver(self, value):
+        self._rust_driver = value
 
     @property
     def kube_client(self):
@@ -76,14 +98,14 @@ class BaseDriver(driver.Driver):
         This method is called asynchonously by the Magnum API, therefore it will not be
         blocking the Magnum API.
         """
+        utils.validate_cluster(context, cluster)
+
         # NOTE(mnaser): We want to set the `stack_id` as early as possible to
         #               make sure we can use it in the cluster creation.
         cluster.stack_id = utils.generate_cluster_api_name(self.k8s_api)
         cluster.save()
 
         self.rust_driver.create_cluster(cluster)
-
-        utils.validate_cluster(context, cluster)
 
         return self._create_cluster(context, cluster)
 
@@ -406,6 +428,9 @@ class BaseDriver(driver.Driver):
         #              The Magnum Cluster API does not have this limitation in this case
         #              we ignore the `nodegroup` parameter and upgrade the entire cluster
         #              at once.
+        utils.validate_kube_tag(cluster_template.labels)
+        utils.validate_network_driver(cluster_template.network_driver)
+
         cluster.cluster_template_id = cluster_template.uuid
         cluster.labels["kube_tag"] = cluster_template.labels["kube_tag"]
 
@@ -454,7 +479,8 @@ class BaseDriver(driver.Driver):
         #               https://github.com/kubernetes-sigs/cluster-api-provider-openstack/pull/990
         utils.delete_loadbalancers(context, cluster)
 
-        self.rust_driver.delete_cluster(cluster)
+        if (cluster.labels or {}).get("kube_tag"):
+            self.rust_driver.delete_cluster(cluster)
         resources.Cluster(
             context,
             self.kube_client,
@@ -468,6 +494,54 @@ class BaseDriver(driver.Driver):
     def validate_master_resize(self, node_count):
         if node_count % 2 == 0 or node_count < 1:
             raise magnum_exception.MasterNGSizeInvalid(requested_size=node_count)
+
+    def validate_cluster_template_create(
+        self, context, cluster_template: magnum_objects.ClusterTemplate
+    ):
+        utils.validate_network_driver(cluster_template.network_driver)
+        utils.validate_kube_tag(cluster_template.labels, required=False)
+
+    def validate_cluster_template_update(
+        self,
+        context,
+        cluster_template: magnum_objects.ClusterTemplate,
+        changed_fields: set[str],
+    ):
+        driver_changed = bool(
+            changed_fields & {"driver", "server_type", "cluster_distro", "coe"}
+        )
+        if driver_changed or "network_driver" in changed_fields:
+            utils.validate_network_driver(cluster_template.network_driver)
+        if driver_changed or "labels" in changed_fields:
+            utils.validate_kube_tag(cluster_template.labels, required=False)
+
+    def validate_cluster_create(
+        self,
+        context,
+        cluster: magnum_objects.Cluster,
+        master_count: int | None = None,
+        node_count: int | None = None,
+    ):
+        utils.validate_cluster(context, cluster, master_count=master_count)
+
+    def validate_cluster_upgrade(
+        self,
+        context,
+        cluster: magnum_objects.Cluster,
+        cluster_template: magnum_objects.ClusterTemplate,
+        max_batch_size,
+        nodegroup: magnum_objects.NodeGroup,
+    ):
+        utils.validate_kube_tag(cluster_template.labels)
+        utils.validate_network_driver(cluster_template.network_driver)
+
+    def validate_nodegroup_create(
+        self,
+        context,
+        cluster: magnum_objects.Cluster,
+        nodegroup: magnum_objects.NodeGroup,
+    ):
+        utils.validate_nodegroup(nodegroup)
 
     @cluster_lock_wrapper
     def create_nodegroup(
