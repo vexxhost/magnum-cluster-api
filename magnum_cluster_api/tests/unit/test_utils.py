@@ -31,6 +31,248 @@ from oslotest import base
 from magnum_cluster_api import exceptions, utils
 
 
+def _mock_server_group_members_limit(mocker, limit):
+    osc = mocker.patch("magnum_cluster_api.clients.get_openstack_api").return_value
+    osc.get_server_group_members_quota_limit.return_value = limit
+    return osc
+
+
+def _get_cluster_with_worker(context, worker_count=1):
+    cluster = magnum_test_utils.get_test_cluster(
+        context,
+        name="my-cluster",
+        labels={},
+    )
+    cluster.stack_id = "kube-test"
+
+    worker = magnum_test_utils.get_test_nodegroup(
+        context,
+        name="default-worker",
+        role="worker",
+        node_count=worker_count,
+        labels={},
+    )
+
+    return cluster, worker
+
+
+def test_validate_cluster_server_group_members_quota_api_create_without_nodegroups(
+    context, mocker
+):
+    cluster = magnum_test_utils.get_test_cluster(
+        context,
+        name="my-cluster",
+        labels={},
+    )
+    cluster.stack_id = None
+    mock_ng_list = mocker.patch("magnum.objects.NodeGroup.list")
+    _mock_server_group_members_limit(mocker, 2)
+
+    utils.validate_cluster_server_group_members_quota(
+        context, cluster, master_count=1, node_count=2
+    )
+    mock_ng_list.assert_not_called()
+
+    with pytest.raises(exceptions.ServerGroupMembersQuotaExceeded) as exc:
+        utils.validate_cluster_server_group_members_quota(
+            context, cluster, master_count=3, node_count=1
+        )
+    assert exc.value.code == 400
+    assert str(exc.value).split(".", 1)[0] == "Server group members quota exceeded"
+    assert "my-cluster" in str(exc.value)
+    assert "requested 3" in str(exc.value).lower()
+    assert "None" not in str(exc.value)
+
+    with pytest.raises(exceptions.ServerGroupMembersQuotaExceeded) as exc:
+        utils.validate_cluster_server_group_members_quota(
+            context, cluster, master_count=1, node_count=3
+        )
+    assert exc.value.code == 400
+    assert "my-cluster-default-worker" in str(exc.value)
+    assert "requested 3" in str(exc.value).lower()
+    assert "None" not in str(exc.value)
+    mock_ng_list.assert_not_called()
+
+
+def test_validate_cluster_server_group_members_quota_api_create_autoscaler_labels(
+    context, mocker
+):
+    cluster = magnum_test_utils.get_test_cluster(
+        context,
+        name="my-cluster",
+        labels={"auto_scaling_enabled": "True", "max_node_count": "5"},
+    )
+    cluster.stack_id = None
+    _mock_server_group_members_limit(mocker, 3)
+
+    with pytest.raises(exceptions.ServerGroupMembersQuotaExceeded) as exc:
+        utils.validate_cluster_server_group_members_quota(
+            context, cluster, master_count=1, node_count=1
+        )
+    assert "requested 5" in str(exc.value).lower()
+
+    cluster.labels = {"auto_scaling_enabled": "True", "min_node_count": "4"}
+    with pytest.raises(exceptions.ServerGroupMembersQuotaExceeded) as exc:
+        utils.validate_cluster_server_group_members_quota(
+            context, cluster, master_count=1, node_count=1
+        )
+    assert "requested 5" in str(exc.value).lower()
+
+
+@pytest.mark.parametrize(
+    "labels",
+    [
+        {"auto_scaling_enabled": "True", "max_node_count": "not-an-int"},
+        {"auto_scaling_enabled": "True", "max_node_count": "-1"},
+        {"auto_scaling_enabled": "True", "min_node_count": "-1"},
+        {
+            "auto_scaling_enabled": "True",
+            "min_node_count": "5",
+            "max_node_count": "2",
+        },
+        {"auto_scaling_enabled": "maybe"},
+    ],
+)
+def test_validate_cluster_server_group_members_quota_rejects_invalid_autoscaler_labels(
+    context, mocker, labels
+):
+    cluster = magnum_test_utils.get_test_cluster(
+        context,
+        name="my-cluster",
+        labels=labels,
+    )
+    cluster.stack_id = None
+    mock_get_osc = mocker.patch("magnum_cluster_api.clients.get_openstack_api")
+
+    # Fails with HTTP 400 before calling Nova, even if master_count would exceed quota
+    with pytest.raises(exception.InvalidParameterValue) as exc:
+        utils.validate_cluster_server_group_members_quota(
+            context, cluster, master_count=5, node_count=1
+        )
+    assert exc.value.code == 400
+    mock_get_osc.assert_not_called()
+
+
+def test_validate_cluster_server_group_members_quota_boundaries(context, mocker):
+    cluster = magnum_test_utils.get_test_cluster(
+        context,
+        name="my-cluster",
+        labels={},
+    )
+    cluster.stack_id = None
+
+    # Zero quota allows zero-sized requests and rejects >= 1
+    _mock_server_group_members_limit(mocker, 0)
+    utils.validate_cluster_server_group_members_quota(
+        context, cluster, master_count=0, node_count=0
+    )
+    with pytest.raises(exceptions.ServerGroupMembersQuotaExceeded):
+        utils.validate_cluster_server_group_members_quota(
+            context, cluster, master_count=1, node_count=0
+        )
+
+    # Zero worker nodes with autoscaling still checks autoscaler max
+    cluster.labels = {"auto_scaling_enabled": "True", "max_node_count": "2"}
+    _mock_server_group_members_limit(mocker, 1)
+    with pytest.raises(exceptions.ServerGroupMembersQuotaExceeded) as exc:
+        utils.validate_cluster_server_group_members_quota(
+            context, cluster, master_count=1, node_count=0
+        )
+    assert "requested 2" in str(exc.value).lower()
+
+    # None limit (unset/unknown) is treated as unconstrained
+    _mock_server_group_members_limit(mocker, None)
+    utils.validate_cluster_server_group_members_quota(
+        context, cluster, master_count=3, node_count=10
+    )
+
+
+def test_validate_nodegroup_server_group_members_quota_dotted_name_title(
+    context, mocker
+):
+    cluster, worker = _get_cluster_with_worker(context, worker_count=4)
+    worker.name = "pool.1"
+    _mock_server_group_members_limit(mocker, 2)
+
+    with pytest.raises(exceptions.ServerGroupMembersQuotaExceeded) as exc:
+        utils.validate_nodegroup_server_group_members_quota(context, cluster, worker)
+
+    assert exc.value.code == 400
+    assert str(exc.value).split(".", 1)[0] == "Server group members quota exceeded"
+    assert "kube-test-pool.1" in str(exc.value)
+
+
+def test_validate_nodegroup_server_group_members_quota_uses_autoscaler_max(
+    context, mocker
+):
+    cluster, worker = _get_cluster_with_worker(context, worker_count=1)
+    cluster.labels["auto_scaling_enabled"] = "True"
+    worker.max_node_count = 5
+    _mock_server_group_members_limit(mocker, 3)
+
+    with pytest.raises(exceptions.ServerGroupMembersQuotaExceeded) as exc:
+        utils.validate_nodegroup_server_group_members_quota(context, cluster, worker)
+
+    assert "requested 5" in str(exc.value).lower()
+
+    # When max_node_count is None, inherits labels["max_node_count"] or min_node_count + 1
+    worker.max_node_count = None
+    worker.min_node_count = 1
+    worker.labels = {"max_node_count": "6"}
+    with pytest.raises(exceptions.ServerGroupMembersQuotaExceeded) as exc:
+        utils.validate_nodegroup_server_group_members_quota(context, cluster, worker)
+    assert "requested 6" in str(exc.value).lower()
+
+    worker.labels = {}
+    worker.min_node_count = 4
+    with pytest.raises(exceptions.ServerGroupMembersQuotaExceeded) as exc:
+        utils.validate_nodegroup_server_group_members_quota(context, cluster, worker)
+    assert "requested 5" in str(exc.value).lower()
+
+    # Negative or inverted label values raise HTTP 400 before calling Nova
+    mock_get_osc = mocker.patch("magnum_cluster_api.clients.get_openstack_api")
+    for bad_labels in ({"max_node_count": "-1"}, {"max_node_count": "2"}):
+        worker.labels = bad_labels
+        with pytest.raises(exception.InvalidParameterValue) as exc:
+            utils.validate_nodegroup_server_group_members_quota(
+                context, cluster, worker
+            )
+        assert exc.value.code == 400
+    mock_get_osc.assert_not_called()
+
+
+def test_validate_nodegroup_server_group_members_quota_ignores_unlimited_quota(
+    context, mocker
+):
+    cluster, worker = _get_cluster_with_worker(context, worker_count=100)
+    _mock_server_group_members_limit(mocker, -1)
+
+    utils.validate_nodegroup_server_group_members_quota(context, cluster, worker)
+
+
+def test_validate_controlplane_server_group_members_quota_admin_project_scoping(
+    context, mocker
+):
+    cluster, _worker = _get_cluster_with_worker(context)
+    context.is_admin = True
+
+    # Same-project admin omits tenant_id to avoid Nova's other_project policy check
+    cluster.project_id = context.project_id
+    osc = _mock_server_group_members_limit(mocker, 10)
+    utils.validate_controlplane_server_group_members_quota(
+        context, cluster, requested=1
+    )
+    osc.get_server_group_members_quota_limit.assert_called_once_with(None)
+
+    # Cross-project admin queries the target cluster's project_id
+    osc.reset_mock()
+    cluster.project_id = "other-project-id"
+    utils.validate_controlplane_server_group_members_quota(
+        context, cluster, requested=1
+    )
+    osc.get_server_group_members_quota_limit.assert_called_once_with("other-project-id")
+
+
 def test_generate_cluster_api_name(mocker):
     mock_cluster_exists = mocker.patch("magnum_cluster_api.utils.cluster_exists")
     mock_cluster_exists.return_value = False

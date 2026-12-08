@@ -20,11 +20,14 @@ import pykube
 import pytest
 import responses
 from heatclient import exc  # type: ignore
+from magnum import objects as magnum_objects  # type: ignore
+from magnum.common import exception as magnum_exception  # type: ignore
 from magnum.objects import fields  # type: ignore
 from magnum.tests.unit.objects import utils  # type: ignore
 from openstack.compute.v2 import flavor as sdk_flavor  # type: ignore
 from oslo_serialization import base64, jsonutils  # type: ignore
 from oslo_utils import uuidutils  # type: ignore
+from oslo_versionedobjects import fields as ovo_fields  # type: ignore
 from responses import matchers
 
 from magnum_cluster_api import driver, exceptions, objects, resources
@@ -651,9 +654,13 @@ def test_driver_api_validation_hooks(mocker):
     # Instantiating the driver directly in magnum-api must not touch Kubernetes
     mock_pykube = mocker.patch("magnum_cluster_api.clients.get_pykube_api")
     mock_rust_cls = mocker.patch("magnum_cluster_api.magnum_cluster_api.Driver")
+    mock_osc_client = mocker.patch(
+        "magnum_cluster_api.clients.get_openstack_api"
+    ).return_value
+    mock_osc_client.get_server_group_members_quota_limit.return_value = 10
 
     drv = driver.UbuntuDriver()
-    ctx = mocker.Mock()
+    ctx = mocker.Mock(is_admin=False)
 
     ct = mocker.Mock(network_driver="calico", labels={"kube_tag": "v1.31.0"})
     drv.validate_cluster_template_create(ctx, ct)
@@ -688,6 +695,8 @@ def test_driver_api_validation_hooks(mocker):
     cluster = mocker.Mock()
     cluster.cluster_template.network_driver = "cilium"
     cluster.labels = {"kube_tag": "v1.31.0"}
+    cluster.name = "test-cluster"
+    cluster.stack_id = None
     cluster.master_count = 0
     cluster.fixed_network = None
     cluster.fixed_subnet = None
@@ -701,8 +710,11 @@ def test_driver_api_validation_hooks(mocker):
     with pytest.raises(exceptions.InvalidKubeTag):
         drv.validate_cluster_create(ctx, cluster, master_count=1, node_count=1)
 
+    cluster.labels = {"kube_tag": "v1.31.0"}
     ng = mocker.Mock()
     ng.name = "valid-pool"
+    ng.node_count = 2
+    ng.role = "worker"
     drv.validate_nodegroup_create(ctx, cluster, ng)
     drv.validate_cluster_upgrade(ctx, cluster, ct, 1, ng)
 
@@ -724,6 +736,289 @@ def test_driver_api_validation_hooks(mocker):
 
     mock_pykube.assert_not_called()
     mock_rust_cls.assert_not_called()
+
+
+def _prepare_unsaved_ovo(obj):
+    """Mirror Magnum's validation.prepare_object_for_validation on unsaved objects."""
+    clone = obj.obj_clone()
+    populated = []
+    for name, field in clone.fields.items():
+        if clone.obj_attr_is_set(name) or name == "cluster_template":
+            continue
+        if field.default is not ovo_fields.UnspecifiedDefault:
+            setattr(clone, name, field.default)
+            populated.append(name)
+        elif field.nullable:
+            setattr(clone, name, None)
+            populated.append(name)
+    if populated:
+        clone.obj_reset_changes(populated)
+    return clone
+
+
+def test_driver_api_validation_hooks_cluster_and_nodegroup_create_quota(
+    context, mocker
+):
+    mock_pykube = mocker.patch("magnum_cluster_api.clients.get_pykube_api")
+    mock_rust_cls = mocker.patch("magnum_cluster_api.magnum_cluster_api.Driver")
+    mock_kube_cls = mocker.patch("magnum_cluster_api.magnum_cluster_api.KubeClient")
+    mock_osc_client = mocker.patch(
+        "magnum_cluster_api.clients.get_openstack_api"
+    ).return_value
+    mock_osc_client.get_server_group_members_quota_limit.return_value = 3
+
+    drv = driver.UbuntuDriver()
+
+    # Exercise real unsaved VersionedObjects prepared like magnum-api
+    ct = utils.get_test_cluster_template(
+        context, network_driver="calico", labels={"kube_tag": "v1.31.0"}
+    )
+    unsaved_cluster = _prepare_unsaved_ovo(
+        magnum_objects.Cluster(
+            context,
+            uuid=uuidutils.generate_uuid(),
+            name="sp-cluster",
+            project_id=context.project_id,
+            user_id=context.user_id,
+            cluster_template_id=ct.uuid,
+            labels={"kube_tag": "v1.31.0"},
+        )
+    )
+    unsaved_cluster.cluster_template = ct
+
+    drv.validate_cluster_create(context, unsaved_cluster, master_count=3, node_count=3)
+
+    with pytest.raises(exceptions.ServerGroupMembersQuotaExceeded) as exc:
+        drv.validate_cluster_create(
+            context, unsaved_cluster, master_count=5, node_count=1
+        )
+    assert exc.value.code == 400
+    assert "sp-cluster" in str(exc.value)
+
+    with pytest.raises(exceptions.ServerGroupMembersQuotaExceeded) as exc:
+        drv.validate_cluster_create(
+            context, unsaved_cluster, master_count=1, node_count=4
+        )
+    assert exc.value.code == 400
+    assert "sp-cluster-default-worker" in str(exc.value)
+
+    unsaved_cluster.labels = {
+        "kube_tag": "v1.31.0",
+        "auto_scaling_enabled": "True",
+        "max_node_count": "5",
+    }
+    with pytest.raises(exceptions.ServerGroupMembersQuotaExceeded) as exc:
+        drv.validate_cluster_create(
+            context, unsaved_cluster, master_count=1, node_count=1
+        )
+    assert exc.value.code == 400
+    assert "requested 5" in str(exc.value).lower()
+
+    cluster = utils.get_test_cluster(
+        context,
+        name="sp-cluster",
+        stack_id="kube-abcde",
+        labels={"kube_tag": "v1.31.0"},
+    )
+    ng = _prepare_unsaved_ovo(
+        magnum_objects.NodeGroup(
+            context,
+            uuid=uuidutils.generate_uuid(),
+            cluster_id=cluster.uuid,
+            project_id=context.project_id,
+            name="pool.1",
+            role="worker",
+            node_count=4,
+            min_node_count=1,
+            labels={},
+        )
+    )
+    with pytest.raises(exceptions.ServerGroupMembersQuotaExceeded) as exc:
+        drv.validate_nodegroup_create(context, cluster, ng)
+    assert exc.value.code == 400
+    assert str(exc.value).split(".", 1)[0] == "Server group members quota exceeded"
+    assert "kube-abcde-pool.1" in str(exc.value)
+
+    cluster.labels = {"kube_tag": "v1.31.0", "auto_scaling_enabled": "True"}
+    ng.node_count = 1
+    ng.max_node_count = 4
+    with pytest.raises(exceptions.ServerGroupMembersQuotaExceeded) as exc:
+        drv.validate_nodegroup_create(context, cluster, ng)
+    assert exc.value.code == 400
+    assert "requested 4" in str(exc.value).lower()
+
+    ng.max_node_count = 3
+    drv.validate_nodegroup_create(context, cluster, ng)
+
+    mock_pykube.assert_not_called()
+    mock_rust_cls.assert_not_called()
+    mock_kube_cls.assert_not_called()
+
+
+def test_driver_api_validation_hooks_cluster_resize_quota(context, mocker):
+    mock_pykube = mocker.patch("magnum_cluster_api.clients.get_pykube_api")
+    mock_rust_cls = mocker.patch("magnum_cluster_api.magnum_cluster_api.Driver")
+    mock_kube_cls = mocker.patch("magnum_cluster_api.magnum_cluster_api.KubeClient")
+    mock_get_osc = mocker.patch("magnum_cluster_api.clients.get_openstack_api")
+    mock_get_osc.return_value.get_server_group_members_quota_limit.return_value = 3
+
+    drv = driver.UbuntuDriver()
+    cluster = utils.get_test_cluster(
+        context, name="sp-cluster", stack_id="kube-abcde", labels={}
+    )
+
+    worker_ng = utils.get_test_nodegroup(
+        context, name="default-worker", role="worker", node_count=2, labels={}
+    )
+    drv.validate_cluster_resize(context, cluster, 3, [], worker_ng)
+
+    with pytest.raises(exceptions.ServerGroupMembersQuotaExceeded) as exc:
+        drv.validate_cluster_resize(context, cluster, 4, [], worker_ng)
+    assert exc.value.code == 400
+    assert "kube-abcde-default-worker" in str(exc.value)
+
+    # Autoscaled cluster resize still validates explicit scale-up node_count
+    cluster.labels = {"auto_scaling_enabled": "True"}
+    with pytest.raises(exceptions.ServerGroupMembersQuotaExceeded) as exc:
+        drv.validate_cluster_resize(context, cluster, 4, [], worker_ng)
+    assert exc.value.code == 400
+    assert "requested 4" in str(exc.value).lower()
+    cluster.labels = {}
+
+    master_ng = utils.get_test_nodegroup(
+        context, name="default-master", role="master", node_count=3, labels={}
+    )
+    with pytest.raises(exceptions.ServerGroupMembersQuotaExceeded) as exc:
+        drv.validate_cluster_resize(context, cluster, 5, [], master_ng)
+    assert exc.value.code == 400
+    assert "kube-abcde" in str(exc.value)
+
+    # Scale-downs must remain allowed even when the project quota is below current size
+    mock_get_osc.reset_mock()
+    oversized_worker = utils.get_test_nodegroup(
+        context, name="default-worker", role="worker", node_count=6, labels={}
+    )
+    drv.validate_cluster_resize(context, cluster, 4, [], oversized_worker)
+
+    oversized_master = utils.get_test_nodegroup(
+        context, name="default-master", role="master", node_count=5, labels={}
+    )
+    drv.validate_cluster_resize(context, cluster, 3, [], oversized_master)
+    mock_get_osc.assert_not_called()
+
+    mock_pykube.assert_not_called()
+    mock_rust_cls.assert_not_called()
+    mock_kube_cls.assert_not_called()
+
+
+def test_driver_api_validation_hooks_nodegroup_update_quota(context, mocker):
+    mock_pykube = mocker.patch("magnum_cluster_api.clients.get_pykube_api")
+    mock_rust_cls = mocker.patch("magnum_cluster_api.magnum_cluster_api.Driver")
+    mock_kube_cls = mocker.patch("magnum_cluster_api.magnum_cluster_api.KubeClient")
+    mock_get_osc = mocker.patch("magnum_cluster_api.clients.get_openstack_api")
+    mock_get_osc.return_value.get_server_group_members_quota_limit.return_value = 3
+
+    drv = driver.UbuntuDriver()
+    cluster = utils.get_test_cluster(
+        context,
+        name="sp-cluster",
+        stack_id="kube-abcde",
+        labels={"auto_scaling_enabled": "True"},
+    )
+
+    persisted_ng = utils.get_test_nodegroup(
+        context,
+        cluster_id=cluster.uuid,
+        name="default-worker",
+        role="worker",
+        min_node_count=1,
+        max_node_count=3,
+        labels={},
+    )
+    mock_get_ng = mocker.patch(
+        "magnum.objects.NodeGroup.get_by_uuid", return_value=persisted_ng
+    )
+
+    updated_ng = persisted_ng.obj_clone()
+    updated_ng.max_node_count = 10
+
+    # Unrelated field update skips DB and Nova lookups
+    drv.validate_nodegroup_update(context, cluster, updated_ng, {"node_labels"})
+    mock_get_ng.assert_not_called()
+    mock_get_osc.assert_not_called()
+
+    # Master nodegroup updates skip DB and Nova lookups
+    master_ng = utils.get_test_nodegroup(
+        context, cluster_id=cluster.uuid, name="default-master", role="master"
+    )
+    drv.validate_nodegroup_update(context, cluster, master_ng, {"max_node_count"})
+    mock_get_ng.assert_not_called()
+    mock_get_osc.assert_not_called()
+
+    # Raising max_node_count above quota is rejected synchronously
+    with pytest.raises(exceptions.ServerGroupMembersQuotaExceeded) as exc:
+        drv.validate_nodegroup_update(context, cluster, updated_ng, {"max_node_count"})
+    assert exc.value.code == 400
+    assert "requested 10" in str(exc.value).lower()
+    mock_get_ng.assert_called_once_with(context, cluster.uuid, updated_ng.uuid)
+
+    # Removing max_node_count (3 -> None) falls back to labels["max_node_count"]
+    persisted_ng.max_node_count = 3
+    updated_ng.max_node_count = None
+    updated_ng.labels = {"max_node_count": "6"}
+    with pytest.raises(exceptions.ServerGroupMembersQuotaExceeded) as exc:
+        drv.validate_nodegroup_update(context, cluster, updated_ng, {"max_node_count"})
+    assert exc.value.code == 400
+    assert "requested 6" in str(exc.value).lower()
+    updated_ng.labels = {}
+
+    # Raising min_node_count when max_node_count is unset raises effective max (min + 1)
+    persisted_ng.max_node_count = None
+    persisted_ng.min_node_count = 1
+    updated_ng.max_node_count = None
+    updated_ng.min_node_count = 4
+    with pytest.raises(exceptions.ServerGroupMembersQuotaExceeded) as exc:
+        drv.validate_nodegroup_update(context, cluster, updated_ng, {"min_node_count"})
+    assert exc.value.code == 400
+    assert "requested 5" in str(exc.value).lower()
+
+    # Repairing a corrupt legacy max_node_count label via PATCH is allowed within quota
+    persisted_ng.max_node_count = None
+    persisted_ng.labels = {"max_node_count": "bad"}
+    updated_ng.min_node_count = 1
+    updated_ng.max_node_count = 3
+    drv.validate_nodegroup_update(context, cluster, updated_ng, {"max_node_count"})
+    updated_ng.max_node_count = 4
+    with pytest.raises(exceptions.ServerGroupMembersQuotaExceeded):
+        drv.validate_nodegroup_update(context, cluster, updated_ng, {"max_node_count"})
+    persisted_ng.labels = {}
+
+    # Lowering max_node_count remains allowed even if still above quota
+    mock_get_osc.reset_mock()
+    persisted_ng.max_node_count = 10
+    updated_ng.max_node_count = 6
+    drv.validate_nodegroup_update(context, cluster, updated_ng, {"max_node_count"})
+    mock_get_osc.assert_not_called()
+
+    # Malformed auto_scaling_enabled raises HTTP 400 before DB or Nova lookups
+    mock_get_ng.reset_mock()
+    cluster.labels = {"auto_scaling_enabled": "maybe"}
+    with pytest.raises(magnum_exception.InvalidParameterValue) as exc:
+        drv.validate_nodegroup_update(context, cluster, updated_ng, {"max_node_count"})
+    assert exc.value.code == 400
+    mock_get_ng.assert_not_called()
+    mock_get_osc.assert_not_called()
+
+    # Non-autoscaled clusters skip nodegroup update quota check
+    cluster.labels = {"auto_scaling_enabled": "False"}
+    updated_ng.max_node_count = 20
+    drv.validate_nodegroup_update(context, cluster, updated_ng, {"max_node_count"})
+    mock_get_ng.assert_not_called()
+    mock_get_osc.assert_not_called()
+
+    mock_pykube.assert_not_called()
+    mock_rust_cls.assert_not_called()
+    mock_kube_cls.assert_not_called()
 
 
 def test_create_cluster_validates_before_saving_stack_id(mocker):

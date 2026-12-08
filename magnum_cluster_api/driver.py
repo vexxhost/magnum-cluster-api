@@ -523,6 +523,33 @@ class BaseDriver(driver.Driver):
         node_count: int | None = None,
     ):
         utils.validate_cluster(context, cluster, master_count=master_count)
+        utils.validate_cluster_server_group_members_quota(
+            context,
+            cluster,
+            master_count=master_count,
+            node_count=node_count,
+        )
+
+    def validate_cluster_resize(
+        self,
+        context,
+        cluster: magnum_objects.Cluster,
+        node_count: int,
+        nodes_to_remove: list[str] | None,
+        nodegroup: magnum_objects.NodeGroup,
+    ):
+        if node_count <= nodegroup.node_count:
+            return
+
+        if nodegroup.role == "master":
+            utils.validate_controlplane_server_group_members_quota(
+                context, cluster, requested=node_count
+            )
+            return
+
+        utils.validate_nodegroup_server_group_members_quota(
+            context, cluster, nodegroup, requested=node_count
+        )
 
     def validate_cluster_upgrade(
         self,
@@ -542,6 +569,39 @@ class BaseDriver(driver.Driver):
         nodegroup: magnum_objects.NodeGroup,
     ):
         utils.validate_nodegroup(nodegroup)
+        utils.validate_nodegroup_server_group_members_quota(context, cluster, nodegroup)
+
+    def validate_nodegroup_update(
+        self,
+        context,
+        cluster: magnum_objects.Cluster,
+        nodegroup: magnum_objects.NodeGroup,
+        changed_fields: set[str],
+    ):
+        if nodegroup.role == "master":
+            return
+
+        if not (changed_fields & {"max_node_count", "min_node_count"}):
+            return
+
+        if not utils.is_auto_scaling_enabled(cluster):
+            return
+
+        requested_members = utils.get_node_group_autoscaler_max_node_count(nodegroup)
+        current_nodegroup = magnum_objects.NodeGroup.get_by_uuid(
+            context, cluster.uuid, nodegroup.uuid
+        )
+        try:
+            current_members = utils.get_node_group_autoscaler_max_node_count(
+                current_nodegroup
+            )
+        except magnum_exception.InvalidParameterValue:
+            current_members = None
+
+        if current_members is None or requested_members > current_members:
+            utils.validate_nodegroup_server_group_members_quota(
+                context, cluster, nodegroup, requested=requested_members
+            )
 
     @cluster_lock_wrapper
     def create_nodegroup(

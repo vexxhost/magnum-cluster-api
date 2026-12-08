@@ -320,7 +320,7 @@ def get_node_group_max_node_count(
         return get_node_group_label_as_int(
             node_group,
             "max_node_count",
-            node_group.min_node_count + 1,
+            (node_group.min_node_count or 0) + 1,
         )
     return node_group.max_node_count
 
@@ -330,7 +330,7 @@ def get_node_group_label_as_bool(
     key: str,
     default: bool,
 ) -> bool:
-    value = node_group.labels.get(key, default)
+    value = (node_group.labels or {}).get(key, default)
     return strutils.bool_from_string(value, strict=True)
 
 
@@ -339,21 +339,21 @@ def get_node_group_label_as_int(
     key: str,
     default: int,
 ) -> int:
-    value = node_group.labels.get(key, str(default))
+    value = (node_group.labels or {}).get(key, str(default))
     return strutils.validate_integer(value, key)
 
 
 def get_cluster_label_as_int(
     cluster: magnum_objects.Cluster, key: str, default: int
 ) -> int:
-    value = cluster.labels.get(key, default)
+    value = (cluster.labels or {}).get(key, default)
     return strutils.validate_integer(value, key)
 
 
 def get_cluster_label_as_bool(
     cluster: magnum_objects.Cluster, key: str, default: bool
 ) -> bool:
-    value = cluster.labels.get(key, default)
+    value = (cluster.labels or {}).get(key, default)
     return strutils.bool_from_string(value, strict=True)
 
 
@@ -563,6 +563,185 @@ def validate_cluster(
             neutron.get_subnet(ctx, cluster.fixed_subnet, source="id", target="name")
         else:
             neutron.get_subnet(ctx, cluster.fixed_subnet, source="name", target="id")
+
+
+def _get_controlplane_server_group_name(cluster: magnum_objects.Cluster) -> str:
+    return cluster.stack_id or cluster.name or "control-plane"
+
+
+def _get_worker_server_group_name(
+    cluster: magnum_objects.Cluster,
+    node_group_name: str,
+) -> str:
+    prefix = cluster.stack_id or cluster.name
+    if prefix:
+        return f"{prefix}-{node_group_name}"
+    return node_group_name
+
+
+def _get_server_group_members_quota_limit(
+    ctx: context.RequestContext,
+    cluster: magnum_objects.Cluster,
+) -> typing.Optional[int]:
+    osc = clients.get_openstack_api(ctx)
+    project_id = (
+        cluster.project_id
+        if ctx.is_admin and cluster.project_id and cluster.project_id != ctx.project_id
+        else None
+    )
+    return osc.get_server_group_members_quota_limit(project_id)
+
+
+def _validate_server_group_members_quota(
+    limit: typing.Optional[int],
+    server_group_name: str,
+    requested: int,
+):
+    if limit is None or limit == -1 or requested <= limit:
+        return
+
+    raise mcapi_exceptions.ServerGroupMembersQuotaExceeded(
+        server_group_name=server_group_name,
+        requested=requested,
+        limit=limit,
+    )
+
+
+def is_auto_scaling_enabled(
+    cluster: magnum_objects.Cluster,
+) -> bool:
+    try:
+        return get_auto_scaling_enabled(cluster)
+    except ValueError as exc:
+        raise exception.InvalidParameterValue(err=str(exc))
+
+
+def _validate_autoscaler_bounds(
+    min_node_count: int,
+    max_node_count: int,
+):
+    if max_node_count < min_node_count:
+        raise exception.InvalidParameterValue(
+            err=(
+                "Label 'max_node_count' (%d) cannot be less than "
+                "'min_node_count' (%d)."
+            )
+            % (max_node_count, min_node_count)
+        )
+
+
+def get_node_group_autoscaler_max_node_count(
+    node_group: magnum_objects.NodeGroup,
+) -> int:
+    min_node_count = node_group.min_node_count or 0
+    if node_group.max_node_count is None:
+        try:
+            max_node_count = strutils.validate_integer(
+                (node_group.labels or {}).get("max_node_count", min_node_count + 1),
+                "max_node_count",
+                min_value=0,
+            )
+        except ValueError as exc:
+            raise exception.InvalidParameterValue(err=str(exc))
+        _validate_autoscaler_bounds(min_node_count, max_node_count)
+        return max_node_count
+    return node_group.max_node_count
+
+
+def get_default_worker_server_group_members(
+    cluster: magnum_objects.Cluster,
+    node_count: int,
+) -> int:
+    if is_auto_scaling_enabled(cluster):
+        labels = cluster.labels or {}
+        try:
+            min_node_count = strutils.validate_integer(
+                labels.get("min_node_count", 0),
+                "min_node_count",
+                min_value=0,
+            )
+            max_node_count = strutils.validate_integer(
+                labels.get("max_node_count", min_node_count + 1),
+                "max_node_count",
+                min_value=0,
+            )
+        except ValueError as exc:
+            raise exception.InvalidParameterValue(err=str(exc))
+        _validate_autoscaler_bounds(min_node_count, max_node_count)
+        return max_node_count
+    return node_count
+
+
+def get_node_group_server_group_members(
+    cluster: magnum_objects.Cluster,
+    node_group: magnum_objects.NodeGroup,
+) -> int:
+    if is_auto_scaling_enabled(cluster):
+        return get_node_group_autoscaler_max_node_count(node_group)
+    return node_group.node_count
+
+
+def validate_cluster_server_group_members_quota(
+    ctx: context.RequestContext,
+    cluster: magnum_objects.Cluster,
+    master_count: int | None = None,
+    node_count: int | None = None,
+):
+    effective_master_count = (
+        cluster.master_count if master_count is None else master_count
+    )
+    requested_workers = (
+        get_default_worker_server_group_members(cluster, node_count)
+        if node_count is not None
+        else None
+    )
+
+    limit = _get_server_group_members_quota_limit(ctx, cluster)
+    _validate_server_group_members_quota(
+        limit=limit,
+        server_group_name=_get_controlplane_server_group_name(cluster),
+        requested=effective_master_count,
+    )
+
+    if requested_workers is not None:
+        _validate_server_group_members_quota(
+            limit=limit,
+            server_group_name=_get_worker_server_group_name(cluster, "default-worker"),
+            requested=requested_workers,
+        )
+
+
+def validate_controlplane_server_group_members_quota(
+    ctx: context.RequestContext,
+    cluster: magnum_objects.Cluster,
+    requested: typing.Optional[int] = None,
+):
+    if requested is None:
+        requested = cluster.master_count
+
+    limit = _get_server_group_members_quota_limit(ctx, cluster)
+    _validate_server_group_members_quota(
+        limit=limit,
+        server_group_name=_get_controlplane_server_group_name(cluster),
+        requested=requested,
+    )
+
+
+def validate_nodegroup_server_group_members_quota(
+    ctx: context.RequestContext,
+    cluster: magnum_objects.Cluster,
+    node_group: magnum_objects.NodeGroup,
+    requested: typing.Optional[int] = None,
+):
+    if requested is None:
+        requested = get_node_group_server_group_members(cluster, node_group)
+
+    limit = _get_server_group_members_quota_limit(ctx, cluster)
+    _validate_server_group_members_quota(
+        limit=limit,
+        server_group_name=_get_worker_server_group_name(cluster, node_group.name),
+        requested=requested,
+    )
 
 
 def validate_nodegroup_name(nodegroup: magnum_objects.NodeGroup):
