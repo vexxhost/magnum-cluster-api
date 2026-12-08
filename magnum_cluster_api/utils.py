@@ -654,8 +654,9 @@ def get_server_group_id(
     name: str,
     project_id: typing.Optional[str] = None,
 ):
-    if g_server_group_cache.get(project_id, name):
-        return g_server_group_cache.get(project_id, name)
+    server_group_id = g_server_group_cache.get(project_id, name)
+    if server_group_id:
+        return server_group_id
 
     # Check if the server group exists already
     osc = clients.get_openstack_api(ctx)
