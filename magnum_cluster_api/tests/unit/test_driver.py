@@ -664,6 +664,43 @@ def test_update_cluster_status_uses_v1beta2_topology_reconciled_fallback(
     assert worker_node_group_obj.status == fields.ClusterStatus.UPDATE_FAILED
 
 
+@pytest.mark.parametrize("labels", [{}, {"kube_tag": ""}, None])
+def test_update_cluster_control_plane_status_allows_missing_kube_tag(
+    mocker,
+    context,
+    mock_rust_driver,
+    ubuntu_driver,
+    cluster_obj,
+    labels,
+):
+    cluster_obj.labels = labels
+    cluster_obj.default_ng_master.status = fields.ClusterStatus.CREATE_COMPLETE
+    cluster_obj.default_ng_master.node_count = 1
+    cluster_obj.default_ng_master.save.reset_mock()
+
+    kcp = mocker.Mock(
+        obj={
+            "metadata": {"generation": 1},
+            "spec": {"version": "v1.31.0"},
+            "status": {
+                "observedGeneration": 1,
+                "version": "v1.31.0",
+                "ready": True,
+                "replicas": 1,
+                "updatedReplicas": 1,
+            },
+        }
+    )
+    mocker.patch(
+        "magnum_cluster_api.resources.get_kubeadm_control_plane", return_value=kcp
+    )
+
+    ng = ubuntu_driver.update_cluster_control_plane_status(context, cluster_obj)
+
+    assert ng.status == fields.ClusterStatus.CREATE_COMPLETE
+    ng.save.assert_called_once()
+
+
 def test_update_cluster_control_plane_status_normalizes_leading_v_in_kube_tag(
     mocker,
     context,

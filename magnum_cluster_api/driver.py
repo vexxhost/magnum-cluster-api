@@ -312,14 +312,18 @@ class BaseDriver(driver.Driver):
             kcp_gen is None or kcp_status.get("observedGeneration") == kcp_gen
         )
 
-        target_version = (utils.get_kube_tag(cluster) or "").lstrip("v")
+        raw_kube_tag = (cluster.labels or {}).get("kube_tag")
+        target_version = (
+            raw_kube_tag.lstrip("v") if isinstance(raw_kube_tag, str) else ""
+        )
         kcp_spec_version = kcp_spec.get("version")
         kcp_status_version = kcp_status.get("version")
-        version_matches = (
-            kcp_spec_version is None or kcp_spec_version.lstrip("v") == target_version
-        ) and (
-            kcp_status_version is None
-            or kcp_status_version.lstrip("v") == target_version
+        version_matches = not target_version or (
+            (kcp_spec_version is None or kcp_spec_version.lstrip("v") == target_version)
+            and (
+                kcp_status_version is None
+                or kcp_status_version.lstrip("v") == target_version
+            )
         )
 
         ready = kcp_status.get("ready", False)

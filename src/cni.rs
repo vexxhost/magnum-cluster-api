@@ -8,7 +8,7 @@
 
 use std::{collections::BTreeMap, str::FromStr};
 
-use json_patch::Patch as JsonPatch;
+use json_patch::{Patch as JsonPatch, PatchOperation};
 use kube::{
     api::{Api, ObjectMeta, Patch, PatchParams},
     Client, Resource,
@@ -489,12 +489,33 @@ struct ClusterCniSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     labels: Option<BTreeMap<String, String>>,
     spec: Value,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    restore_single_node_replicas: bool,
+    /// Full pre-upgrade `spec` so rollback can restore any non-Magnum-owned
+    /// fields displaced by `apply_cluster_cni(..., force=true)` (such as
+    /// JSON-patched `operator.replicas: 1`, operator-set `imageRepository`, or
+    /// custom Cilium `providerConfig` keys) via RFC 6902 JSON Patch without
+    /// claiming `FIELD_MANAGER` SSA ownership.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    full_spec: Option<Value>,
 }
 
-fn has_single_node_operator_replicas(spec: &Value) -> bool {
-    spec.pointer("/providerConfig/operator/replicas") == Some(&json!(1))
+/// Build an RFC 6902 JSON Patch restoring any keys present in `orig_spec` that
+/// are missing or altered in `restored_spec`, skipping `Remove` ops so keys
+/// concurrently added by an operator between snapshot and rollback are kept.
+fn restore_displaced_spec_patch(restored_spec: &Value, orig_spec: &Value) -> Option<JsonPatch> {
+    let diff = json_patch::diff(
+        &json!({ "spec": restored_spec }),
+        &json!({ "spec": orig_spec }),
+    );
+    let ops: Vec<PatchOperation> = diff
+        .0
+        .into_iter()
+        .filter(|op| matches!(op, PatchOperation::Add(_) | PatchOperation::Replace(_)))
+        .collect();
+    if ops.is_empty() {
+        None
+    } else {
+        Some(JsonPatch(ops))
+    }
 }
 
 /// Snapshot the Magnum-managed `ClusterCNI` fields as JSON (or `None` if
@@ -512,10 +533,7 @@ pub async fn snapshot_cluster_cni(
         return Ok(None);
     };
     let remote_val = serde_json::to_value(&remote)?;
-    let remote_had_single_node_replicas = remote.spec.r#type == CniDriver::Cilium.as_ref()
-        && remote_val
-            .get("spec")
-            .is_some_and(has_single_node_operator_replicas);
+    let full_spec = remote_val.get("spec").cloned();
 
     let managed_fields_v1 = remote
         .metadata
@@ -546,9 +564,9 @@ pub async fn snapshot_cluster_cni(
         (labels, spec)
     } else {
         // No `FIELD_MANAGER` Apply entry exists yet (for example an operator
-        // pre-created the ClusterCNI). Only snapshot `type` and `version` so
-        // forced SSA rollback never steals ownership of operator-managed
-        // `providerConfig` or `imageRepository` fields.
+        // pre-created the ClusterCNI). Only snapshot `type` and `version` for
+        // the SSA payload so forced SSA rollback never claims ownership of
+        // operator-managed `providerConfig` or `imageRepository` fields.
         let labels = remote
             .metadata
             .labels
@@ -563,12 +581,10 @@ pub async fn snapshot_cluster_cni(
         (labels, serde_json::to_value(&managed)?)
     };
 
-    let restore_single_node_replicas =
-        remote_had_single_node_replicas && !has_single_node_operator_replicas(&spec);
     let snapshot = ClusterCniSnapshot {
         labels,
         spec,
-        restore_single_node_replicas,
+        full_spec,
     };
 
     Ok(Some(serde_json::to_string(&snapshot)?))
@@ -606,12 +622,14 @@ pub async fn restore_cluster_cni(
             &Patch::Apply(&payload),
         )
         .await?;
-    // If `operator.replicas: 1` was previously applied outside SSA (by
-    // `reconcile_existing_cluster_cni` on scale-down), the failed single-node
-    // SSA upgrade took ownership of it and rollback's SSA apply removed it.
-    // Re-apply via JSON Patch so 1-node Cilium clusters stay schedulable.
-    if snapshot.restore_single_node_replicas {
-        if let Some(patch) = cilium_operator_replicas_patch(&restored, true) {
+    // Restore any non-Magnum-owned fields that the failed forced SSA apply
+    // displaced and SSA rollback then removed (for example JSON-patched
+    // `operator.replicas: 1`, an operator-set `imageRepository`, or custom
+    // Cilium `providerConfig` keys) via JSON Patch without claiming SSA
+    // ownership under `FIELD_MANAGER`.
+    if let Some(orig_spec) = snapshot.full_spec {
+        let restored_spec = serde_json::to_value(&restored.spec)?;
+        if let Some(patch) = restore_displaced_spec_patch(&restored_spec, &orig_spec) {
             api.patch(
                 cluster_name,
                 &PatchParams::default(),
@@ -2378,8 +2396,9 @@ mod envtest_tests {
             .is_none());
 
         // 4e-op: Operator-created Calico ClusterCNI (no FIELD_MANAGER Apply entry
-        //        yet) with custom providerConfig survives snapshot -> apply ->
-        //        restore -> subsequent apply without losing operator providerConfig.
+        //        yet) with custom providerConfig and imageRepository survives
+        //        snapshot -> forced conflicting apply -> restore -> subsequent
+        //        apply without losing operator providerConfig or imageRepository.
         let op_calico = ClusterCni {
             metadata: ObjectMeta {
                 name: Some("kube-op01".to_owned()),
@@ -2388,6 +2407,7 @@ mod envtest_tests {
             spec: ClusterCniSpec {
                 r#type: "calico".to_owned(),
                 version: Some("3.30".to_owned()),
+                image_repository: Some("mirror-a.example.com".to_owned()),
                 provider_config: Some(btreemap! {
                     "installation".to_owned() => json!({ "calicoNetwork": { "mtu": 1450 } }),
                 }),
@@ -2402,7 +2422,39 @@ mod envtest_tests {
             .await
             .unwrap()
             .unwrap();
-        let op_cluster = magnum::Cluster {
+        let op_cluster_mirror_b = magnum::Cluster {
+            uuid: "op-calico-uuid".to_owned(),
+            stack_id: Some("kube-op01".to_owned()),
+            cluster_template: magnum::ClusterTemplate {
+                network_driver: "calico".to_owned(),
+            },
+            labels: magnum::ClusterLabels::builder()
+                .calico_tag(Some("3.31".to_owned()))
+                .container_infra_prefix(Some("mirror-b.example.com".to_owned()))
+                .build(),
+            ..Default::default()
+        };
+        apply_cluster_cni(&client, NAMESPACE, &op_cluster_mirror_b, false)
+            .await
+            .unwrap();
+        restore_cluster_cni(&client, NAMESPACE, "kube-op01", Some(&op_snap))
+            .await
+            .unwrap();
+        let op_rolled_back = api.get("kube-op01").await.unwrap();
+        assert_eq!(op_rolled_back.spec.version.as_deref(), Some("3.30"));
+        assert_eq!(
+            op_rolled_back.spec.image_repository.as_deref(),
+            Some("mirror-a.example.com")
+        );
+        assert_eq!(
+            op_rolled_back
+                .spec
+                .provider_config
+                .as_ref()
+                .and_then(|m| m.get("installation")),
+            Some(&json!({ "calicoNetwork": { "mtu": 1450 } }))
+        );
+        let op_cluster_no_mirror = magnum::Cluster {
             uuid: "op-calico-uuid".to_owned(),
             stack_id: Some("kube-op01".to_owned()),
             cluster_template: magnum::ClusterTemplate {
@@ -2413,26 +2465,14 @@ mod envtest_tests {
                 .build(),
             ..Default::default()
         };
-        apply_cluster_cni(&client, NAMESPACE, &op_cluster, false)
-            .await
-            .unwrap();
-        restore_cluster_cni(&client, NAMESPACE, "kube-op01", Some(&op_snap))
-            .await
-            .unwrap();
-        let op_rolled_back = api.get("kube-op01").await.unwrap();
-        assert_eq!(op_rolled_back.spec.version.as_deref(), Some("3.30"));
-        assert_eq!(
-            op_rolled_back
-                .spec
-                .provider_config
-                .as_ref()
-                .and_then(|m| m.get("installation")),
-            Some(&json!({ "calicoNetwork": { "mtu": 1450 } }))
-        );
-        let op_next_upgrade = apply_cluster_cni(&client, NAMESPACE, &op_cluster, false)
+        let op_next_upgrade = apply_cluster_cni(&client, NAMESPACE, &op_cluster_no_mirror, false)
             .await
             .unwrap();
         assert_eq!(op_next_upgrade.spec.version.as_deref(), Some("3.31"));
+        assert_eq!(
+            op_next_upgrade.spec.image_repository.as_deref(),
+            Some("mirror-a.example.com")
+        );
         assert_eq!(
             op_next_upgrade
                 .spec
@@ -2440,6 +2480,69 @@ mod envtest_tests {
                 .as_ref()
                 .and_then(|m| m.get("installation")),
             Some(&json!({ "calicoNetwork": { "mtu": 1450 } }))
+        );
+
+        // 4e-op-cilium: Operator-created Cilium ClusterCNI with custom values
+        //               for keys Magnum also writes (`cni.chainingMode`,
+        //               `sessionAffinity`) restores those values on rollback.
+        let op_cilium = ClusterCni {
+            metadata: ObjectMeta {
+                name: Some("kube-op02".to_owned()),
+                ..Default::default()
+            },
+            spec: ClusterCniSpec {
+                r#type: "cilium".to_owned(),
+                version: Some("1.18".to_owned()),
+                provider_config: Some(btreemap! {
+                    "cni".to_owned() => json!({ "chainingMode": "generic-veth" }),
+                    "sessionAffinity".to_owned() => json!(false),
+                }),
+                ..Default::default()
+            },
+            status: None,
+        };
+        api.create(&PostParams::default(), &op_cilium)
+            .await
+            .unwrap();
+        let op_cilium_snap = snapshot_cluster_cni(&client, NAMESPACE, "kube-op02")
+            .await
+            .unwrap()
+            .unwrap();
+        let op_cilium_cluster = magnum::Cluster {
+            uuid: "op-cilium-uuid".to_owned(),
+            stack_id: Some("kube-op02".to_owned()),
+            cluster_template: magnum::ClusterTemplate {
+                network_driver: "cilium".to_owned(),
+            },
+            labels: magnum::ClusterLabels::builder()
+                .cilium_tag(Some("1.19".to_owned()))
+                .build(),
+            ..Default::default()
+        };
+        apply_cluster_cni(&client, NAMESPACE, &op_cilium_cluster, false)
+            .await
+            .unwrap();
+        restore_cluster_cni(&client, NAMESPACE, "kube-op02", Some(&op_cilium_snap))
+            .await
+            .unwrap();
+        let op_cilium_rolled_back = api.get("kube-op02").await.unwrap();
+        assert_eq!(op_cilium_rolled_back.spec.version.as_deref(), Some("1.18"));
+        assert_eq!(
+            op_cilium_rolled_back
+                .spec
+                .provider_config
+                .as_ref()
+                .and_then(|m| m.get("cni"))
+                .and_then(|v| v.get("chainingMode")),
+            Some(&json!("generic-veth"))
+        );
+        assert_eq!(
+            op_cilium_rolled_back
+                .spec
+                .provider_config
+                .as_ref()
+                .and_then(|m| m.get("sessionAffinity")),
+            Some(&json!(false))
         );
 
         // 4e. Snapshot -> upgrade -> SSA rollback -> subsequent upgrade on a
