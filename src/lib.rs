@@ -33,7 +33,9 @@ fn magnum_cluster_api(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<client::KubeClient>()?;
     m.add_class::<driver::Driver>()?;
     m.add_class::<monitor::Monitor>()?;
+    m.add_function(wrap_pyfunction!(cni::py_cni_tag_label, m)?)?;
     m.add_function(wrap_pyfunction!(cni::py_sync_cni_labels, m)?)?;
+    m.add_function(wrap_pyfunction!(cni::py_validate_cni_version, m)?)?;
 
     Ok(())
 }

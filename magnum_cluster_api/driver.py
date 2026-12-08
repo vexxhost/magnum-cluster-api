@@ -668,40 +668,8 @@ class BaseDriver(driver.Driver):
         #              The Magnum Cluster API does not have this limitation in this case
         #              we ignore the `nodegroup` parameter and upgrade the entire cluster
         #              at once.
-        utils.validate_kube_tag(cluster_template.labels)
-        utils.validate_network_driver(cluster_template.network_driver)
-
         old_template = getattr(cluster, "cluster_template", None)
-        if (
-            old_template is not None
-            and old_template.network_driver != cluster_template.network_driver
-        ):
-            raise magnum_exception.NotSupported(
-                operation=(
-                    f"Changing cluster network_driver during upgrade from "
-                    f"{old_template.network_driver!r} to {cluster_template.network_driver!r}"
-                )
-            )
-
-        old_template_labels = {
-            k: "" if v is None else str(v)
-            for k, v in (getattr(old_template, "labels", None) or {}).items()
-        }
-        new_template_labels = {
-            k: "" if v is None else str(v)
-            for k, v in (getattr(cluster_template, "labels", None) or {}).items()
-        }
-        current_labels = {
-            k: "" if v is None else str(v) for k, v in (cluster.labels or {}).items()
-        }
-
-        updated_labels = magnum_cluster_api.sync_cni_labels(
-            cluster_template.network_driver,
-            old_template_labels,
-            new_template_labels,
-            current_labels,
-        )
-        updated_labels["kube_tag"] = cluster_template.labels["kube_tag"]
+        updated_labels = utils.validate_cluster_upgrade(cluster, cluster_template)
 
         old_template_id = cluster.cluster_template_id
         old_labels = dict(cluster.labels or {})
@@ -859,6 +827,7 @@ class BaseDriver(driver.Driver):
     ):
         utils.validate_network_driver(cluster_template.network_driver)
         utils.validate_kube_tag(cluster_template.labels, required=False)
+        utils.validate_cni_tag(cluster_template.network_driver, cluster_template.labels)
 
     def validate_cluster_template_update(
         self,
@@ -873,6 +842,14 @@ class BaseDriver(driver.Driver):
             utils.validate_network_driver(cluster_template.network_driver)
         if driver_changed or "labels" in changed_fields:
             utils.validate_kube_tag(cluster_template.labels, required=False)
+        if (
+            driver_changed
+            or "network_driver" in changed_fields
+            or "labels" in changed_fields
+        ):
+            utils.validate_cni_tag(
+                cluster_template.network_driver, cluster_template.labels
+            )
 
     def validate_cluster_create(
         self,
@@ -918,8 +895,7 @@ class BaseDriver(driver.Driver):
         max_batch_size,
         nodegroup: magnum_objects.NodeGroup,
     ):
-        utils.validate_kube_tag(cluster_template.labels)
-        utils.validate_network_driver(cluster_template.network_driver)
+        utils.validate_cluster_upgrade(cluster, cluster_template)
 
     def validate_nodegroup_create(
         self,

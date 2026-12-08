@@ -31,7 +31,13 @@ from oslo_utils import uuidutils  # type: ignore
 from oslo_versionedobjects import fields as ovo_fields  # type: ignore
 from responses import matchers
 
-from magnum_cluster_api import driver, exceptions, magnum_cluster_api, objects, resources
+from magnum_cluster_api import (
+    driver,
+    exceptions,
+    magnum_cluster_api,
+    objects,
+    resources,
+)
 
 
 def test_base_driver_does_not_need_trust():
@@ -1096,7 +1102,7 @@ def test_upgrade_cluster_restores_cluster_fields_on_rust_driver_failure(
         context,
         uuid=uuidutils.generate_uuid(),
         network_driver="cilium",
-        labels={"kube_tag": "v1.34.8", "cilium_tag": "invalid"},
+        labels={"kube_tag": "v1.34.8", "cilium_tag": "1.19"},
     )
     cluster_obj.cluster_template = old_template
     cluster_obj.cluster_template_id = old_template.uuid
@@ -1108,11 +1114,13 @@ def test_upgrade_cluster_restores_cluster_fields_on_rust_driver_failure(
 
     ubuntu_driver.rust_driver.reset_mock(side_effect=True)
     ubuntu_driver.rust_driver.preflight_cluster_cni_check.side_effect = (
-        magnum_cluster_api.CniValidationError("invalid CNI version")
+        magnum_cluster_api.CniValidationError("ClusterCNI CRD is not installed")
     )
 
     try:
-        with pytest.raises(magnum_exception.NotSupported, match="invalid CNI version"):
+        with pytest.raises(
+            magnum_exception.NotSupported, match="ClusterCNI CRD is not installed"
+        ):
             ubuntu_driver.upgrade_cluster(
                 context, cluster_obj, new_template, None, None
             )
@@ -2142,6 +2150,22 @@ def test_driver_api_validation_hooks(mocker):
     with pytest.raises(exceptions.InvalidKubeTag):
         drv.validate_cluster_template_update(ctx, ct_bad_tag, {"driver"})
 
+    # Malformed CNI version tag on a template is rejected immediately
+    ct_bad_cni_tag = mocker.Mock(
+        network_driver="cilium",
+        labels={"kube_tag": "v1.33.12", "cilium_tag": "1.19.0-rc1"},
+    )
+    with pytest.raises(exceptions.InvalidCNITag):
+        drv.validate_cluster_template_create(ctx, ct_bad_cni_tag)
+    with pytest.raises(exceptions.InvalidCNITag):
+        drv.validate_cluster_template_update(ctx, ct_bad_cni_tag, {"labels"})
+    with pytest.raises(exceptions.InvalidCNITag):
+        drv.validate_cluster_template_update(ctx, ct_bad_cni_tag, {"network_driver"})
+    with pytest.raises(exceptions.InvalidCNITag):
+        drv.validate_cluster_template_update(ctx, ct_bad_cni_tag, {"driver"})
+    # Unchanged fields are not re-validated on update
+    drv.validate_cluster_template_update(ctx, ct_bad_cni_tag, {"name"})
+
     bad_ct = mocker.Mock(network_driver="flannel", labels={})
     with pytest.raises(exceptions.UnsupportedCNI):
         drv.validate_cluster_template_create(ctx, bad_ct)
@@ -2154,6 +2178,7 @@ def test_driver_api_validation_hooks(mocker):
 
     cluster = mocker.Mock()
     cluster.cluster_template.network_driver = "cilium"
+    cluster.cluster_template.labels = {"kube_tag": "v1.31.0"}
     cluster.labels = {"kube_tag": "v1.31.0"}
     cluster.name = "test-cluster"
     cluster.stack_id = None
@@ -2161,6 +2186,13 @@ def test_driver_api_validation_hooks(mocker):
     cluster.fixed_network = None
     cluster.fixed_subnet = None
     drv.validate_cluster_create(ctx, cluster, master_count=3, node_count=2)
+
+    cluster.labels = {"kube_tag": "v1.31.0", "cilium_tag": "1.19"}
+    drv.validate_cluster_create(ctx, cluster, master_count=3, node_count=2)
+
+    cluster.labels = {"kube_tag": "v1.31.0", "cilium_tag": "latest"}
+    with pytest.raises(exceptions.InvalidCNITag):
+        drv.validate_cluster_create(ctx, cluster, master_count=1, node_count=1)
 
     cluster.labels = {}
     with pytest.raises(exceptions.KubeTagRequired):
@@ -2176,7 +2208,28 @@ def test_driver_api_validation_hooks(mocker):
     ng.node_count = 2
     ng.role = "worker"
     drv.validate_nodegroup_create(ctx, cluster, ng)
-    drv.validate_cluster_upgrade(ctx, cluster, ct, 1, ng)
+
+    cilium_ct = mocker.Mock(
+        network_driver="cilium", labels={"kube_tag": "v1.33.12", "cilium_tag": "1.19"}
+    )
+    drv.validate_cluster_upgrade(ctx, cluster, cilium_ct, 1, ng)
+
+    # Switching CNI driver (cilium -> calico) is rejected synchronously
+    with pytest.raises(magnum_exception.NotSupported):
+        drv.validate_cluster_upgrade(ctx, cluster, ct, 1, ng)
+
+    # Malformed target template CNI tag is rejected synchronously
+    with pytest.raises(exceptions.InvalidCNITag):
+        drv.validate_cluster_upgrade(ctx, cluster, ct_bad_cni_tag, 1, ng)
+
+    # Invalid surviving cluster-level CNI pin is rejected synchronously
+    cluster.labels = {"kube_tag": "v1.31.0", "cilium_tag": "bad-pin"}
+    cilium_auto_ct = mocker.Mock(
+        network_driver="cilium", labels={"kube_tag": "v1.33.12"}
+    )
+    with pytest.raises(exceptions.InvalidCNITag):
+        drv.validate_cluster_upgrade(ctx, cluster, cilium_auto_ct, 1, ng)
+    cluster.labels = {"kube_tag": "v1.31.0"}
 
     with pytest.raises(exceptions.KubeTagRequired):
         drv.validate_cluster_upgrade(ctx, cluster, bad_ct, 1, ng)
@@ -2497,6 +2550,10 @@ def test_create_cluster_validates_before_saving_stack_id(mocker):
     with pytest.raises(exceptions.KubeTagRequired):
         drv.create_cluster(mocker.Mock(), cluster, 60)
 
+    cluster.labels = {"kube_tag": "v1.33.12", "calico_tag": "invalid"}
+    with pytest.raises(exceptions.InvalidCNITag):
+        drv.create_cluster(mocker.Mock(), cluster, 60)
+
     mock_gen_name.assert_not_called()
     cluster.save.assert_not_called()
     drv.rust_driver.create_cluster.assert_not_called()
@@ -2564,6 +2621,13 @@ def test_upgrade_cluster_validates_before_mutating_nodegroups(mocker):
     bad_cni_ct = mocker.Mock(network_driver="flannel", labels={"kube_tag": "v1.31.0"})
     with pytest.raises(exceptions.UnsupportedCNI):
         drv.upgrade_cluster(mocker.Mock(), cluster, bad_cni_ct, 1, ng)
+
+    bad_cni_tag_ct = mocker.Mock(
+        network_driver="calico",
+        labels={"kube_tag": "v1.31.0", "calico_tag": "latest"},
+    )
+    with pytest.raises(exceptions.InvalidCNITag):
+        drv.upgrade_cluster(mocker.Mock(), cluster, bad_cni_tag_ct, 1, ng)
 
     ng.save.assert_not_called()
     drv.rust_driver.upgrade_cluster.assert_not_called()

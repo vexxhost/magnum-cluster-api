@@ -127,6 +127,36 @@ pub fn tag_label_for_driver(network_driver: &str) -> Option<&'static str> {
         .map(CniDriver::tag_label)
 }
 
+/// Python-callable wrapper around [`tag_label_for_driver`].
+#[pyfunction(name = "cni_tag_label")]
+pub fn py_cni_tag_label(network_driver: &str) -> Option<&'static str> {
+    tag_label_for_driver(network_driver)
+}
+
+/// Validate an optional CNI version override (`calico_tag` or `cilium_tag`)
+/// for `network_driver`, returning the normalized version (`None` when unset
+/// or blank).
+///
+/// Pure function with no Kubernetes client or Tokio runtime, safe to invoke
+/// synchronously from `magnum-api` validation hooks.
+pub fn validate_cni_version(
+    network_driver: &str,
+    version: Option<&str>,
+) -> Result<Option<String>, CniError> {
+    CniDriver::from_str(network_driver)
+        .map_err(|_| CniError::UnsupportedDriver(network_driver.to_owned()))?;
+    normalize_version(version)
+}
+
+/// Python-callable wrapper around [`validate_cni_version`].
+#[pyfunction(name = "validate_cni_version", signature = (network_driver, version=None))]
+pub fn py_validate_cni_version(
+    network_driver: &str,
+    version: Option<&str>,
+) -> PyResult<Option<String>> {
+    Ok(validate_cni_version(network_driver, version)?)
+}
+
 /// Compute the updated cluster labels for a cluster upgrade.
 ///
 /// Always returns a new map so callers reassign `cluster.labels` rather than
@@ -1060,6 +1090,32 @@ mod tests {
         );
         let err = build_cluster_cni(&cluster, false).unwrap_err();
         assert!(matches!(err, CniError::InvalidVersion(v) if v == bad_version));
+    }
+
+    #[rstest]
+    #[case("cilium", None, None)]
+    #[case("cilium", Some(""), None)]
+    #[case("cilium", Some("   "), None)]
+    #[case("cilium", Some("1.19"), Some("1.19"))]
+    #[case("cilium", Some("v1.19.11"), Some("v1.19.11"))]
+    #[case("calico", Some(" 3.31 "), Some("3.31"))]
+    #[case("calico", Some("v3.31.7"), Some("v3.31.7"))]
+    fn validate_cni_version_accepts_valid_inputs(
+        #[case] driver: &str,
+        #[case] raw: Option<&str>,
+        #[case] expected: Option<&str>,
+    ) {
+        let got = validate_cni_version(driver, raw).expect("valid CNI version");
+        assert_eq!(got.as_deref(), expected);
+    }
+
+    #[test]
+    fn validate_cni_version_rejects_unsupported_driver_and_bad_version() {
+        let err = validate_cni_version("flannel", Some("1.0")).unwrap_err();
+        assert!(matches!(err, CniError::UnsupportedDriver(d) if d == "flannel"));
+
+        let err = validate_cni_version("cilium", Some("v1.19.0-rc1")).unwrap_err();
+        assert!(matches!(err, CniError::InvalidVersion(v) if v == "v1.19.0-rc1"));
     }
 
     #[test]
