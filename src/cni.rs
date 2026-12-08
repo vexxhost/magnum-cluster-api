@@ -393,7 +393,7 @@ pub async fn apply_cluster_cni(
     let api: Api<ClusterCni> = Api::namespaced(client.clone(), namespace);
     let payload = ssa_payload(name, desired.metadata.labels.as_ref(), &desired.spec);
 
-    match api
+    let applied = match api
         .patch(
             name,
             &PatchParams::apply(FIELD_MANAGER).force(),
@@ -401,10 +401,25 @@ pub async fn apply_cluster_cni(
         )
         .await
     {
-        Ok(cni) => Ok(cni),
-        Err(kube::Error::Api(ref err)) if err.code == 404 => Err(CniError::CrdNotInstalled),
-        Err(err) => Err(CniError::Kubernetes(err)),
+        Ok(cni) => cni,
+        Err(kube::Error::Api(ref err)) if err.code == 404 => return Err(CniError::CrdNotInstalled),
+        Err(err) => return Err(CniError::Kubernetes(err)),
+    };
+
+    // If a prior scale-down wrote `operator.replicas: 1` via JSON Patch
+    // (`reconcile_existing_cluster_cni`, outside SSA field management) and a
+    // subsequent best-effort scale-up patch failed, SSA alone will not remove
+    // it because `FIELD_MANAGER` never owned that key. Clear any stale
+    // `replicas: 1` here while preserving operator-customized replica counts.
+    if desired.spec.r#type == CniDriver::Cilium.as_ref() && !is_single_node {
+        if let Some(patch) = cilium_operator_replicas_patch(&applied, false) {
+            return Ok(api
+                .patch(name, &PatchParams::default(), &Patch::Json::<()>(patch))
+                .await?);
+        }
     }
+
+    Ok(applied)
 }
 
 /// Read-only preflight check for `create_cluster` and `upgrade_cluster`:
@@ -440,9 +455,46 @@ pub async fn preflight_cluster_cni(
     }
 }
 
-/// Snapshot the Magnum-managed `ClusterCNI` spec fields as JSON (or `None` if
+/// Recursively project `value` onto the keys owned by a Kubernetes
+/// `managedFields` `fieldsV1` tree (`f:<key>` entries).
+fn project_fields_v1(value: &Value, fields: &serde_json::Map<String, Value>) -> Value {
+    let field_entries: Vec<(&str, &Value)> = fields
+        .iter()
+        .filter_map(|(k, v)| k.strip_prefix("f:").map(|name| (name, v)))
+        .collect();
+    if field_entries.is_empty() {
+        if fields.contains_key(".") && value.is_object() {
+            return json!({});
+        }
+        return value.clone();
+    }
+    let Some(obj) = value.as_object() else {
+        return value.clone();
+    };
+    let mut projected = serde_json::Map::new();
+    for (name, child_fields) in field_entries {
+        if let Some(child_val) = obj.get(name) {
+            let projected_child = match child_fields.as_object() {
+                Some(child_map) if !child_map.is_empty() => project_fields_v1(child_val, child_map),
+                _ => child_val.clone(),
+            };
+            projected.insert(name.to_owned(), projected_child);
+        }
+    }
+    Value::Object(projected)
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ClusterCniSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    labels: Option<BTreeMap<String, String>>,
+    spec: Value,
+}
+
+/// Snapshot the Magnum-managed `ClusterCNI` fields as JSON (or `None` if
 /// absent) so `upgrade_cluster` can roll back a `ClusterCNI` write via
-/// Server-Side Apply if a subsequent step fails.
+/// Server-Side Apply without losing `metadata.labels["cluster-uuid"]` or
+/// stealing ownership of operator-managed `spec.providerConfig` keys.
 pub async fn snapshot_cluster_cni(
     client: &Client,
     namespace: &str,
@@ -452,19 +504,60 @@ pub async fn snapshot_cluster_cni(
     let Some(remote) = get_cluster_cni_opt(&api, cluster_name).await? else {
         return Ok(None);
     };
-    let managed = ClusterCniSpec {
-        r#type: remote.spec.r#type,
-        version: remote.spec.version,
-        image_repository: remote.spec.image_repository,
-        provider_config: remote.spec.provider_config,
-        ..Default::default()
+    let remote_val = serde_json::to_value(&remote)?;
+
+    let managed_fields_v1 = remote
+        .metadata
+        .managed_fields
+        .as_deref()
+        .and_then(|entries| {
+            entries.iter().find(|entry| {
+                entry.manager.as_deref() == Some(FIELD_MANAGER)
+                    && entry.operation.as_deref() == Some("Apply")
+            })
+        })
+        .and_then(|entry| entry.fields_v1.as_ref())
+        .and_then(|fv1| fv1.0.as_object());
+
+    let snapshot = if let Some(fields_v1) = managed_fields_v1 {
+        let projected = project_fields_v1(&remote_val, fields_v1);
+        let labels = projected
+            .pointer("/metadata/labels")
+            .and_then(|v| serde_json::from_value::<BTreeMap<String, String>>(v.clone()).ok())
+            .filter(|m| !m.is_empty());
+        let mut spec = projected.get("spec").cloned().unwrap_or_else(|| json!({}));
+        if let Some(spec_obj) = spec.as_object_mut() {
+            spec_obj
+                .entry("type".to_owned())
+                .or_insert_with(|| json!(remote.spec.r#type));
+        }
+        ClusterCniSnapshot { labels, spec }
+    } else {
+        let labels = remote
+            .metadata
+            .labels
+            .as_ref()
+            .and_then(|m| m.get("cluster-uuid"))
+            .map(|uuid| btreemap! { "cluster-uuid".to_owned() => uuid.clone() });
+        let managed = ClusterCniSpec {
+            r#type: remote.spec.r#type,
+            version: remote.spec.version,
+            image_repository: remote.spec.image_repository,
+            provider_config: remote.spec.provider_config,
+            ..Default::default()
+        };
+        ClusterCniSnapshot {
+            labels,
+            spec: serde_json::to_value(&managed)?,
+        }
     };
-    Ok(Some(serde_json::to_string(&managed)?))
+
+    Ok(Some(serde_json::to_string(&snapshot)?))
 }
 
-/// Restore a `ClusterCNI` to a previously captured spec snapshot via
-/// Server-Side Apply, or delete it if `snapshot_spec_json` is `None` (meaning
-/// it did not exist before the failed upgrade).
+/// Restore a `ClusterCNI` to a previously captured snapshot via Server-Side
+/// Apply, or delete it if `snapshot_spec_json` is `None` (meaning it did not
+/// exist before the failed upgrade).
 pub async fn restore_cluster_cni(
     client: &Client,
     namespace: &str,
@@ -476,8 +569,17 @@ pub async fn restore_cluster_cni(
         client.delete_resource(api, cluster_name).await?;
         return Ok(());
     };
-    let previous_spec: ClusterCniSpec = serde_json::from_str(spec_json)?;
-    let payload = ssa_payload(cluster_name, None, &previous_spec);
+    let snapshot: ClusterCniSnapshot = serde_json::from_str(spec_json)?;
+    let mut metadata = json!({ "name": cluster_name });
+    if let Some(labels) = snapshot.labels {
+        metadata["labels"] = json!(labels);
+    }
+    let payload = json!({
+        "apiVersion": ClusterCni::api_version(&()),
+        "kind": ClusterCni::kind(&()),
+        "metadata": metadata,
+        "spec": snapshot.spec,
+    });
     api.patch(
         cluster_name,
         &PatchParams::apply(FIELD_MANAGER).force(),
@@ -523,17 +625,29 @@ fn cilium_operator_replicas_patch(cni: &ClusterCni, is_single_node: bool) -> Opt
         if op.get("replicas") != Some(&json!(1)) {
             return None;
         }
-        let remove_path = if op.len() == 1 {
+        let (test_path, test_value, remove_path) = if op.len() == 1 {
             if cfg.map(BTreeMap::len) == Some(1) {
-                "/spec/providerConfig"
+                (
+                    "/spec/providerConfig",
+                    json!({ "operator": { "replicas": 1 } }),
+                    "/spec/providerConfig",
+                )
             } else {
-                "/spec/providerConfig/operator"
+                (
+                    "/spec/providerConfig/operator",
+                    json!({ "replicas": 1 }),
+                    "/spec/providerConfig/operator",
+                )
             }
         } else {
-            "/spec/providerConfig/operator/replicas"
+            (
+                "/spec/providerConfig/operator/replicas",
+                json!(1),
+                "/spec/providerConfig/operator/replicas",
+            )
         };
         vec![
-            json!({ "op": "test", "path": "/spec/providerConfig/operator/replicas", "value": 1 }),
+            json!({ "op": "test", "path": test_path, "value": test_value }),
             json!({ "op": "remove", "path": remove_path }),
         ]
     };
@@ -1838,6 +1952,7 @@ mod tests {
                 assert_eq!(req.method(), Method::PATCH);
                 let body = req.into_body().collect_bytes().await.unwrap();
                 let applied: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(applied["metadata"]["labels"]["cluster-uuid"], "cluster-uuid-123");
                 assert_eq!(applied["spec"]["type"], "calico");
                 assert_eq!(applied["spec"]["version"], "3.30");
                 assert!(applied["spec"].get("chartRepository").is_none());
@@ -1852,6 +1967,58 @@ mod tests {
                 .await
                 .expect("restore failed");
             handle.await.unwrap();
+        }
+
+        #[test]
+        fn cilium_operator_replicas_patch_tests_exact_removed_subtree() {
+            // Case 1: operator is the only key in providerConfig -> test whole providerConfig
+            let only_op = ClusterCni {
+                spec: ClusterCniSpec {
+                    r#type: "cilium".to_owned(),
+                    provider_config: Some(btreemap! {
+                        "operator".to_owned() => json!({ "replicas": 1 }),
+                    }),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let patch = cilium_operator_replicas_patch(&only_op, false).unwrap();
+            assert_eq!(
+                serde_json::to_value(&patch).unwrap(),
+                json!([
+                    {
+                        "op": "test",
+                        "path": "/spec/providerConfig",
+                        "value": { "operator": { "replicas": 1 } },
+                    },
+                    { "op": "remove", "path": "/spec/providerConfig" },
+                ])
+            );
+
+            // Case 2: operator has only replicas: 1 alongside other providerConfig keys
+            let op_with_siblings = ClusterCni {
+                spec: ClusterCniSpec {
+                    r#type: "cilium".to_owned(),
+                    provider_config: Some(btreemap! {
+                        "sessionAffinity".to_owned() => json!(true),
+                        "operator".to_owned() => json!({ "replicas": 1 }),
+                    }),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let patch = cilium_operator_replicas_patch(&op_with_siblings, false).unwrap();
+            assert_eq!(
+                serde_json::to_value(&patch).unwrap(),
+                json!([
+                    {
+                        "op": "test",
+                        "path": "/spec/providerConfig/operator",
+                        "value": { "replicas": 1 },
+                    },
+                    { "op": "remove", "path": "/spec/providerConfig/operator" },
+                ])
+            );
         }
 
         #[tokio::test]
@@ -2124,6 +2291,127 @@ mod envtest_tests {
             .unwrap();
         assert_eq!(
             scaled_down
+                .spec
+                .provider_config
+                .as_ref()
+                .and_then(|m| m.get("operator"))
+                .and_then(|v| v.get("replicas")),
+            Some(&json!(1))
+        );
+        // 4d. Multi-node apply_cluster_cni clears stale JSON-patched operator.replicas: 1
+        //     even when a prior best-effort scale-up patch was skipped/failed.
+        let recovered = apply_cluster_cni(&client, NAMESPACE, &cilium_cluster, false)
+            .await
+            .unwrap();
+        assert!(recovered
+            .spec
+            .provider_config
+            .as_ref()
+            .and_then(|m| m.get("operator"))
+            .and_then(|v| v.get("replicas"))
+            .is_none());
+
+        // 4e. Snapshot -> upgrade -> SSA rollback -> subsequent upgrade on a
+        //     Magnum-managed Cilium ClusterCNI with an operator-owned
+        //     providerConfig key must preserve both metadata.labels["cluster-uuid"]
+        //     and the operator's providerConfig key without stealing ownership.
+        api.patch(
+            "kube-cil01",
+            &PatchParams::apply("platform-operator").force(),
+            &Patch::Apply(&json!({
+                "apiVersion": ClusterCni::api_version(&()),
+                "kind": ClusterCni::kind(&()),
+                "metadata": { "name": "kube-cil01" },
+                "spec": {
+                    "providerConfig": {
+                        "ipv4NativeRoutingCIDR": "10.100.0.0/16",
+                    },
+                },
+            })),
+        )
+        .await
+        .expect("operator SSA patch must succeed");
+        let cilium_snap = snapshot_cluster_cni(&client, NAMESPACE, "kube-cil01")
+            .await
+            .unwrap()
+            .unwrap();
+        let mut changed_cluster = cilium_cluster.clone();
+        changed_cluster.labels.cilium_tag = Some("1.19".to_owned());
+        changed_cluster.labels.cilium_hubble_ui_enabled = "false".to_owned();
+        let upgraded_cilium = apply_cluster_cni(&client, NAMESPACE, &changed_cluster, false)
+            .await
+            .unwrap();
+        assert_eq!(upgraded_cilium.spec.version.as_deref(), Some("1.19"));
+        assert!(upgraded_cilium
+            .spec
+            .provider_config
+            .as_ref()
+            .and_then(|m| m.get("hubble"))
+            .and_then(|v| v.get("ui"))
+            .and_then(|v| v.get("enabled"))
+            .is_none());
+        restore_cluster_cni(&client, NAMESPACE, "kube-cil01", Some(&cilium_snap))
+            .await
+            .unwrap();
+        let rolled_back_cilium = api.get("kube-cil01").await.unwrap();
+        assert_eq!(rolled_back_cilium.spec.version, None);
+        assert_eq!(
+            rolled_back_cilium
+                .metadata
+                .labels
+                .as_ref()
+                .and_then(|l| l.get("cluster-uuid"))
+                .map(String::as_str),
+            Some("cilium-uuid")
+        );
+        assert_eq!(
+            rolled_back_cilium
+                .spec
+                .provider_config
+                .as_ref()
+                .and_then(|m| m.get("hubble"))
+                .and_then(|v| v.get("ui"))
+                .and_then(|v| v.get("enabled")),
+            Some(&json!(true))
+        );
+        assert_eq!(
+            rolled_back_cilium
+                .spec
+                .provider_config
+                .as_ref()
+                .and_then(|m| m.get("ipv4NativeRoutingCIDR")),
+            Some(&json!("10.100.0.0/16"))
+        );
+        // Subsequent upgrade must still preserve the operator-owned key (proving
+        // rollback did not steal ownership under FIELD_MANAGER).
+        let after_next_upgrade = apply_cluster_cni(&client, NAMESPACE, &cilium_cluster, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            after_next_upgrade
+                .metadata
+                .labels
+                .as_ref()
+                .and_then(|l| l.get("cluster-uuid"))
+                .map(String::as_str),
+            Some("cilium-uuid")
+        );
+        assert_eq!(
+            after_next_upgrade
+                .spec
+                .provider_config
+                .as_ref()
+                .and_then(|m| m.get("ipv4NativeRoutingCIDR")),
+            Some(&json!("10.100.0.0/16"))
+        );
+
+        let scaled_down_again =
+            reconcile_existing_cluster_cni(&client, NAMESPACE, &cilium_cluster, true)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            scaled_down_again
                 .spec
                 .provider_config
                 .as_ref()

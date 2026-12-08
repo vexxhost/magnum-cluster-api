@@ -1113,20 +1113,24 @@ def test_upgrade_cluster_restores_cluster_fields_on_rust_driver_failure(
         ng.save.reset_mock()
 
     ubuntu_driver.rust_driver.reset_mock(side_effect=True)
-    ubuntu_driver.rust_driver.preflight_cluster_cni_check.side_effect = (
-        magnum_cluster_api.CniValidationError("ClusterCNI CRD is not installed")
+    ubuntu_driver.rust_driver.preflight_cluster_cni_check.side_effect = magnum_cluster_api.CniValidationError(
+        "ClusterCNI CRD (cni.vexxhost.com/v1alpha1) is not installed on the management cluster"
     )
 
     try:
         with pytest.raises(
-            magnum_exception.NotSupported, match="ClusterCNI CRD is not installed"
-        ):
+            exceptions.ClusterCNIPreflightFailed,
+            match="ClusterCNI CRD",
+        ) as exc_info:
             ubuntu_driver.upgrade_cluster(
                 context, cluster_obj, new_template, None, None
             )
     finally:
         ubuntu_driver.rust_driver.preflight_cluster_cni_check.side_effect = None
 
+    assert isinstance(exc_info.value, magnum_exception.NotSupported)
+    assert exc_info.value.code == 400
+    assert str(exc_info.value).split(".", 1)[0] == "Cluster CNI preflight check failed"
     assert cluster_obj.cluster_template_id == old_template.uuid
     assert cluster_obj.cluster_template.uuid == old_template.uuid
     assert cluster_obj.labels == {"kube_tag": "v1.33.12"}
@@ -1134,6 +1138,31 @@ def test_upgrade_cluster_restores_cluster_fields_on_rust_driver_failure(
     ubuntu_driver.rust_driver.upgrade_cluster.assert_not_called()
     for ng in cluster_obj.nodegroups:
         ng.save.assert_not_called()
+
+
+def test_resize_cluster_allows_legacy_custom_cni_tag(mocker):
+    drv = driver.UbuntuDriver()
+    drv.k8s_api = mocker.Mock()
+    drv.rust_driver = mocker.Mock()
+
+    mocker.patch("magnum_cluster_api.sync.ClusterLock")
+    mock_update_ng = mocker.patch.object(drv, "_update_nodegroup")
+
+    cluster = mocker.Mock()
+    cluster.uuid = "cluster-uuid"
+    cluster.stack_id = "kube-legacy"
+    cluster.cluster_template.network_driver = "cilium"
+    cluster.labels = {"kube_tag": "v1.31.0", "cilium_tag": "v1.15.3-custom"}
+    cluster.master_count = 1
+    cluster.fixed_network = None
+    cluster.fixed_subnet = None
+    ng = mocker.Mock()
+
+    ctx = mocker.Mock()
+    drv.resize_cluster(ctx, cluster, mocker.Mock(), 2, [], nodegroup=ng)
+
+    drv.rust_driver.clear_empty_failure_domains.assert_called_once_with("kube-legacy")
+    mock_update_ng.assert_called_once_with(ctx, cluster, ng)
 
 
 def test_upgrade_cluster_aborts_before_rust_upgrade_on_get_object_error(

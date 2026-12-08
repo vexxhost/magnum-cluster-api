@@ -19,7 +19,7 @@ components on the management cluster:
    (`clusterctl init --addon cni`) and its `ExtensionConfig`
    (`extensionconfig.yaml`).
 4. **RBAC for `magnum-conductor`:** ensure the service account used by
-   `magnum-conductor` has `get`, `create`, `update`, and `delete` permissions
+   `magnum-conductor` has `get`, `create`, `patch`, and `delete` permissions
    on `clustercnis` in API group `cni.vexxhost.com` within the `magnum-system`
    namespace.
 

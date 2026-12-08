@@ -610,7 +610,7 @@ class BaseDriver(driver.Driver):
         This method is called asynchonously by the Magnum API, therefore it will not be
         blocking the Magnum API.
         """
-        utils.validate_cluster(context, cluster)
+        utils.validate_cluster(context, cluster, validate_cni_tag_label=False)
         self._clear_empty_failure_domains(cluster)
 
         if nodes_to_remove:
@@ -700,7 +700,7 @@ class BaseDriver(driver.Driver):
                     cluster, is_single_node=is_single_node
                 )
             except magnum_cluster_api.CniValidationError as err:
-                raise magnum_exception.NotSupported(operation=str(err)) from err
+                raise exceptions.ClusterCNIPreflightFailed(reason=str(err)) from err
 
             for ng, orig_status, orig_image_id, orig_labels in nodegroup_snapshots:
                 ng.status = fields.ClusterStatus.UPDATE_IN_PROGRESS

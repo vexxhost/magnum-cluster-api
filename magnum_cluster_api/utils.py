@@ -597,6 +597,7 @@ def validate_cluster(
     ctx: context.RequestContext,
     cluster: magnum_objects.Cluster,
     master_count: int | None = None,
+    validate_cni_tag_label: bool = True,
 ):
     # Check network driver
     validate_network_driver(cluster.cluster_template.network_driver)
@@ -604,8 +605,10 @@ def validate_cluster(
     # Check required kube_tag label
     validate_kube_tag(cluster.labels)
 
-    # Check optional CNI version override label
-    validate_cni_tag(cluster.cluster_template.network_driver, cluster.labels)
+    # Check optional CNI version override label (skipped on resize so legacy
+    # clusters with custom tags created before ClusterCNI remain resizable)
+    if validate_cni_tag_label:
+        validate_cni_tag(cluster.cluster_template.network_driver, cluster.labels)
 
     # Check master count
     effective_master_count = (
