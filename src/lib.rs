@@ -2,6 +2,7 @@ mod addons;
 mod client;
 mod clients;
 mod cluster_api;
+mod cni;
 mod driver;
 mod failure_domains;
 mod features;
@@ -24,13 +25,15 @@ const _: () = assert!(
 );
 
 #[pymodule]
-fn magnum_cluster_api(m: &Bound<'_, PyModule>) -> PyResult<()> {
+fn magnum_cluster_api(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     logging::init();
 
     m.add("CLUSTER_CLASS_NAME", CLUSTER_CLASS_NAME.as_str())?;
+    m.add("CniValidationError", py.get_type::<cni::CniValidationError>())?;
     m.add_class::<client::KubeClient>()?;
     m.add_class::<driver::Driver>()?;
     m.add_class::<monitor::Monitor>()?;
+    m.add_function(wrap_pyfunction!(cni::py_sync_cni_labels, m)?)?;
 
     Ok(())
 }

@@ -15,12 +15,15 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 from heatclient import exc  # type: ignore
 from magnum import objects as magnum_objects  # type: ignore
 from magnum.common import exception as magnum_exception  # type: ignore
 from magnum.conductor import scale_manager  # type: ignore
 from magnum.drivers.common import driver  # type: ignore
 from magnum.objects import fields  # type: ignore
+from oslo_log import log as logging  # type: ignore
 
 from magnum_cluster_api import (
     clients,
@@ -32,6 +35,9 @@ from magnum_cluster_api import (
     sync,
     utils,
 )
+
+LOG = logging.getLogger(__name__)
+CNI_HOOK_FAILURE_GRACE_SECONDS = 30
 
 
 def cluster_lock_wrapper(func):
@@ -105,7 +111,8 @@ class BaseDriver(driver.Driver):
         cluster.stack_id = utils.generate_cluster_api_name(self.k8s_api)
         cluster.save()
 
-        self.rust_driver.create_cluster(cluster)
+        is_single_node = self._is_single_node(cluster.nodegroups)
+        self.rust_driver.create_cluster(cluster, is_single_node=is_single_node)
 
         return self._create_cluster(context, cluster)
 
@@ -159,7 +166,7 @@ class BaseDriver(driver.Driver):
             rust_driver=self.rust_driver,
         ).apply(),
 
-    def _get_cluster_status_reason(self, capi_cluster):
+    def _get_cluster_status_reason(self, capi_cluster, cni_status=None):
         capi_cluster_status_reason = ""
         capi_ops_cluster_status_reason = ""
 
@@ -180,10 +187,101 @@ class BaseDriver(driver.Driver):
                 list(capi_ops_cluster_events)[-1]
             )
 
-        return "CAPI Cluster status: %s. CAPI OpenstackCluster status reason: %s" % (
+        reason = "CAPI Cluster status: %s. CAPI OpenstackCluster status reason: %s" % (
             capi_cluster_status_reason,
             capi_ops_cluster_status_reason,
         )
+        if cni_status and cni_status.get("message"):
+            reason = f"{reason}. {cni_status['message']}"
+        return reason
+
+    @staticmethod
+    def _condition_age_seconds(condition: dict) -> float | None:
+        raw_ts = condition.get("lastTransitionTime")
+        if not raw_ts or not isinstance(raw_ts, str):
+            return None
+        try:
+            ts = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        return (datetime.now(timezone.utc) - ts).total_seconds()
+
+    @staticmethod
+    def _is_single_node(nodegroups) -> bool:
+        return (
+            sum(
+                (ng.node_count or 0)
+                for ng in nodegroups
+                if not (getattr(ng, "status", None) or "").startswith("DELETE")
+            )
+            < 2
+        )
+
+    def _target_is_single_node(
+        self,
+        cluster: magnum_objects.Cluster,
+        updated_nodegroup: magnum_objects.NodeGroup | None = None,
+    ) -> bool:
+        nodegroups = list(cluster.nodegroups)
+        if updated_nodegroup is not None:
+            by_name = {ng.name: ng for ng in nodegroups}
+            by_name[updated_nodegroup.name] = updated_nodegroup
+            nodegroups = list(by_name.values())
+        return self._is_single_node(nodegroups)
+
+    def _reconcile_cni_node_sizing(
+        self,
+        cluster: magnum_objects.Cluster,
+        updated_nodegroup: magnum_objects.NodeGroup | None = None,
+        best_effort: bool = False,
+    ):
+        if cluster.cluster_template.network_driver != "cilium":
+            return
+        is_single_node = self._target_is_single_node(
+            cluster, updated_nodegroup=updated_nodegroup
+        )
+        try:
+            self.rust_driver.reconcile_existing_cluster_cni(
+                cluster, is_single_node=is_single_node
+            )
+        except Exception:
+            if not best_effort:
+                raise
+            LOG.warning(
+                "Failed to reconcile Cilium ClusterCNI node sizing for cluster %s; "
+                "will retry on next cluster operation.",
+                cluster.uuid,
+                exc_info=True,
+            )
+
+    @staticmethod
+    def _fail_cluster_and_nodegroups(
+        cluster: magnum_objects.Cluster,
+        node_groups: list[magnum_objects.NodeGroup],
+        reason: str,
+    ):
+        for ng in node_groups:
+            if ng.status == fields.ClusterStatus.CREATE_IN_PROGRESS:
+                ng.status = fields.ClusterStatus.CREATE_FAILED
+                ng.status_reason = reason
+                ng.save()
+            elif ng.status == fields.ClusterStatus.UPDATE_IN_PROGRESS:
+                ng.status = fields.ClusterStatus.UPDATE_FAILED
+                ng.status_reason = reason
+                ng.save()
+            elif ng.status == fields.ClusterStatus.DELETE_IN_PROGRESS:
+                ng.status = fields.ClusterStatus.DELETE_FAILED
+                ng.status_reason = reason
+                ng.save()
+
+        cluster.status_reason = reason
+        if cluster.status == fields.ClusterStatus.CREATE_IN_PROGRESS:
+            cluster.status = fields.ClusterStatus.CREATE_FAILED
+        else:
+            cluster.status = fields.ClusterStatus.UPDATE_FAILED
+        cluster.save()
 
     def update_cluster_control_plane_status(
         self,
@@ -191,23 +289,46 @@ class BaseDriver(driver.Driver):
         cluster: magnum_objects.Cluster,
     ):
         nodegroup = cluster.default_ng_master
+        if nodegroup.status.endswith("_FAILED") or nodegroup.status.startswith(
+            "DELETE"
+        ):
+            return nodegroup
         action = nodegroup.status.split("_")[0]
 
         kcp = resources.get_kubeadm_control_plane(self.k8s_api, cluster)
         if kcp is None:
             return nodegroup
 
-        generation = kcp.obj.get("status", {}).get("observedGeneration", 1)
+        kcp_meta = kcp.obj.get("metadata", {})
+        kcp_spec = kcp.obj.get("spec", {})
+        kcp_status = kcp.obj.get("status", {})
+
+        generation = kcp_status.get("observedGeneration", 1)
         if generation > 1:
             action = "UPDATE"
 
-        ready = kcp.obj.get("status", {}).get("ready", False)
-        failure_message = kcp.obj.get("status", {}).get("failureMessage")
+        kcp_gen = kcp_meta.get("generation")
+        kcp_gen_current = (
+            kcp_gen is None or kcp_status.get("observedGeneration") == kcp_gen
+        )
 
-        updated_replicas = kcp.obj.get("status", {}).get("updatedReplicas")
-        replicas = kcp.obj.get("status", {}).get("replicas")
+        target_version = (utils.get_kube_tag(cluster) or "").lstrip("v")
+        kcp_spec_version = kcp_spec.get("version")
+        kcp_status_version = kcp_status.get("version")
+        version_matches = (
+            kcp_spec_version is None or kcp_spec_version.lstrip("v") == target_version
+        ) and (
+            kcp_status_version is None
+            or kcp_status_version.lstrip("v") == target_version
+        )
 
-        if updated_replicas != replicas:
+        ready = kcp_status.get("ready", False)
+        failure_message = kcp_status.get("failureMessage")
+
+        updated_replicas = kcp_status.get("updatedReplicas")
+        replicas = kcp_status.get("replicas")
+
+        if not kcp_gen_current or not version_matches or updated_replicas != replicas:
             nodegroup.status = f"{action}_IN_PROGRESS"
         elif (
             updated_replicas == replicas and nodegroup.node_count == replicas and ready
@@ -227,10 +348,6 @@ class BaseDriver(driver.Driver):
         #               need to refresh it to make sure we have the latest data.
         cluster.refresh()
 
-        # TODO: watch for topology change instead
-        node_groups = [
-            self.update_cluster_control_plane_status(context, cluster)
-        ] + self.update_nodegroups_status(context, cluster)
         osc = clients.get_openstack_api(context)
 
         capi_cluster = resources.Cluster(
@@ -251,16 +368,116 @@ class BaseDriver(driver.Driver):
             if capi_cluster is None:
                 return
 
+            cni_status = (
+                self.rust_driver.get_cluster_cni_status(cluster.stack_id)
+                if cluster.stack_id
+                else None
+            )
+            if cni_status and cni_status.get("terminal_failure"):
+                reason = cni_status.get("message") or (
+                    f"ClusterCNI {cni_status.get('reason') or 'Failed'}"
+                )
+                self._fail_cluster_and_nodegroups(
+                    cluster, list(cluster.nodegroups), reason
+                )
+                return
+
             capi_cluster.reload()
-            status_map = {
-                c["type"]: c["status"]
-                for c in capi_cluster.obj.get("status", {}).get("conditions", [])
+            capi_gen = (capi_cluster.obj.get("metadata") or {}).get("generation")
+            capi_status = capi_cluster.obj.get("status") or {}
+            capi_observed_gen = capi_status.get("observedGeneration")
+            if capi_gen is not None and capi_observed_gen != capi_gen:
+                return
+
+            # ClusterReconciler updates Cluster.status.observedGeneration
+            # independently of ClusterTopologyReconciler; wait until v1beta2
+            # TopologyReconciled has also observed the current generation.
+            v1beta2_conditions = (capi_status.get("v1beta2") or {}).get(
+                "conditions"
+            ) or []
+            v1beta2_topo = next(
+                (
+                    c
+                    for c in v1beta2_conditions
+                    if c.get("type") == "TopologyReconciled"
+                ),
+                None,
+            )
+            if (
+                capi_gen is not None
+                and v1beta2_topo is not None
+                and v1beta2_topo.get("observedGeneration") != capi_gen
+            ):
+                return
+
+            conditions_map = {
+                c["type"]: c for c in (capi_status.get("conditions") or [])
             }
+            status_map = {k: v["status"] for k, v in conditions_map.items()}
+
+            topology_cond = conditions_map.get("TopologyReconciled") or v1beta2_topo
+            if topology_cond and topology_cond.get("status") == "False":
+                topo_reason = topology_cond.get("reason")
+                topo_message = topology_cond.get("message") or ""
+                is_cni_hook_failure = (
+                    cluster.status == fields.ClusterStatus.UPDATE_IN_PROGRESS
+                    and topo_reason in ("TopologyReconcileFailed", "ReconcileFailed")
+                    and "got failure response" in topo_message
+                    and '.capi-cni"' in topo_message
+                    and cni_status is not None
+                    and cni_status.get("generation_current") is True
+                    and (
+                        '"before-cluster-upgrade.capi-cni"' in topo_message
+                        or (
+                            cni_status.get("ready")
+                            and cni_status.get("upgrade_compatible") is False
+                        )
+                    )
+                )
+                if is_cni_hook_failure:
+                    # Only prefer cni_status["message"] when CNI is ready and
+                    # incompatible; when CNI is still rolling out, its message
+                    # is a progress string ("Upgrading: ..."), so use topo_message.
+                    reason = (
+                        cni_status.get("message")
+                        if cni_status.get("ready")
+                        and cni_status.get("upgrade_compatible") is False
+                        else None
+                    ) or (
+                        topo_message
+                        or cni_status.get("message")
+                        or "ClusterCNI Incompatible: CNI does not support target Kubernetes version"
+                    )
+                    # Require the hook failure to persist across a second poll
+                    # and past the grace window so stale informer-cache races or
+                    # transient 409 conflicts in CNI hooks do not falsely abort
+                    # healthy upgrades.
+                    cond_age = self._condition_age_seconds(topology_cond)
+                    grace_elapsed = (
+                        cond_age is None or cond_age >= CNI_HOOK_FAILURE_GRACE_SECONDS
+                    )
+                    if cluster.status_reason == reason and grace_elapsed:
+                        self._fail_cluster_and_nodegroups(
+                            cluster, list(cluster.nodegroups), reason
+                        )
+                    else:
+                        cluster.status_reason = reason
+                        cluster.save()
+                    return
+
+                reason = self._get_cluster_status_reason(
+                    capi_cluster, cni_status=cni_status
+                )
+                if topo_message:
+                    reason = f"{reason}. {topo_message}"
+                cluster.status_reason = reason
+                cluster.save()
+                return
 
             for condition in ("ControlPlaneReady", "InfrastructureReady", "Ready"):
                 if status_map.get(condition) != "True":
                     cluster.status_reason = self._get_cluster_status_reason(
-                        capi_cluster
+                        capi_cluster, cni_status=cni_status
                     )
                     cluster.save()
                     return
@@ -279,8 +496,26 @@ class BaseDriver(driver.Driver):
             ):
                 resources.ClusterAutoscalerHelmRelease(self.k8s_api, cluster).apply()
 
+            # Hold nodegroup and cluster completion while ClusterCNI is still
+            # converging so CNI-only upgrades do not flip nodegroups to
+            # UPDATE_COMPLETE before CNI finishes (or fails terminally).
+            if cni_status and not cni_status.get("ready"):
+                cluster.status_reason = cni_status.get("message") or (
+                    "ClusterCNI Pending: waiting for CNI to be ready"
+                )
+                cluster.save()
+                return
+
+            # TODO: watch for topology change instead
+            node_groups = [
+                self.update_cluster_control_plane_status(context, cluster)
+            ] + self.update_nodegroups_status(context, cluster)
+
             for ng in node_groups:
                 if not ng.status.endswith("_COMPLETE"):
+                    if cni_status and cni_status.get("message"):
+                        cluster.status_reason = cni_status["message"]
+                        cluster.save()
                     return
                 if ng.status == fields.ClusterStatus.DELETE_COMPLETE:
                     should_destroy = (
@@ -299,6 +534,11 @@ class BaseDriver(driver.Driver):
                 cluster.status = fields.ClusterStatus.UPDATE_COMPLETE
 
             cluster.save()
+            return
+
+        # TODO: watch for topology change instead
+        self.update_cluster_control_plane_status(context, cluster)
+        self.update_nodegroups_status(context, cluster)
 
         if cluster.status == fields.ClusterStatus.DELETE_IN_PROGRESS:
             if capi_cluster and capi_cluster.exists():
@@ -431,34 +671,153 @@ class BaseDriver(driver.Driver):
         utils.validate_kube_tag(cluster_template.labels)
         utils.validate_network_driver(cluster_template.network_driver)
 
-        cluster.cluster_template_id = cluster_template.uuid
-        cluster.labels["kube_tag"] = cluster_template.labels["kube_tag"]
+        old_template = getattr(cluster, "cluster_template", None)
+        if (
+            old_template is not None
+            and old_template.network_driver != cluster_template.network_driver
+        ):
+            raise magnum_exception.NotSupported(
+                operation=(
+                    f"Changing cluster network_driver during upgrade from "
+                    f"{old_template.network_driver!r} to {cluster_template.network_driver!r}"
+                )
+            )
 
-        for ng in cluster.nodegroups:
-            ng.status = fields.ClusterStatus.UPDATE_IN_PROGRESS
-            ng.image_id = cluster_template.image_id
-            ng.labels["kube_tag"] = cluster_template.labels["kube_tag"]
-            ng.save()
+        old_template_labels = {
+            k: "" if v is None else str(v)
+            for k, v in (getattr(old_template, "labels", None) or {}).items()
+        }
+        new_template_labels = {
+            k: "" if v is None else str(v)
+            for k, v in (getattr(cluster_template, "labels", None) or {}).items()
+        }
+        current_labels = {
+            k: "" if v is None else str(v) for k, v in (cluster.labels or {}).items()
+        }
+
+        updated_labels = magnum_cluster_api.sync_cni_labels(
+            cluster_template.network_driver,
+            old_template_labels,
+            new_template_labels,
+            current_labels,
+        )
+        updated_labels["kube_tag"] = cluster_template.labels["kube_tag"]
+
+        old_template_id = cluster.cluster_template_id
+        old_labels = dict(cluster.labels or {})
+
+        cluster.cluster_template_id = cluster_template.uuid
+        cluster.cluster_template = cluster_template
+        if hasattr(cluster, "obj_reset_changes"):
+            cluster.obj_reset_changes(["cluster_template"], recursive=True)
+        # Reassigning `cluster.labels` (rather than mutating in place) ensures
+        # oslo_versionedobjects marks `labels` dirty so Magnum persists it.
+        cluster.labels = updated_labels
+
+        nodegroups = list(cluster.nodegroups)
+        nodegroup_snapshots = [
+            (ng, ng.status, ng.image_id, dict(ng.labels or {})) for ng in nodegroups
+        ]
+        mutated_nodegroups = []
+        is_single_node = self._is_single_node(nodegroups)
 
         # NOTE(mnaser): We run a full apply on the cluster regardless of the changes, since
         #               the expectation is that running an upgrade operation will change
         #               the cluster in some way.
-        self._clear_empty_failure_domains(cluster)
-        self.rust_driver.upgrade_cluster(cluster)
-        resources.apply_cluster_from_magnum_cluster(
-            context, self.kube_client, self.k8s_api, cluster
-        )
-        self.kube_client.update_cluster(
-            "magnum-system",
-            cluster.stack_id,
-            resources.Cluster(
+        cni_mutated = False
+        cni_snapshot = None
+        try:
+            try:
+                self.rust_driver.preflight_cluster_cni_check(
+                    cluster, is_single_node=is_single_node
+                )
+            except magnum_cluster_api.CniValidationError as err:
+                raise magnum_exception.NotSupported(operation=str(err)) from err
+
+            for ng, orig_status, orig_image_id, orig_labels in nodegroup_snapshots:
+                ng.status = fields.ClusterStatus.UPDATE_IN_PROGRESS
+                ng.image_id = cluster_template.image_id
+                ng_labels = dict(orig_labels)
+                ng_labels["kube_tag"] = cluster_template.labels["kube_tag"]
+                ng.labels = ng_labels
+                ng.save()
+                mutated_nodegroups.append((ng, orig_status, orig_image_id, orig_labels))
+
+            # Build and validate the CAPI Cluster manifest (OpenStack lookups,
+            # immutable-field resolution, and CAPI validating webhook dry-run)
+            # and apply addon secrets before deleting live CCM/CSI pods or
+            # mutating ClusterCNI.
+            capi_cluster_obj = resources.Cluster(
                 context,
                 self.kube_client,
                 self.k8s_api,
                 cluster,
                 rust_driver=self.rust_driver,
-            ).get_object(),
-        )
+            ).get_object()
+
+            # Ensure the target release's ClusterClass exists before CAPI's
+            # dry-run validating webhook checks spec.topology.class and its
+            # variable schema (safe and idempotent for running clusters).
+            self.rust_driver.apply_cluster_class()
+
+            self._clear_empty_failure_domains(cluster)
+            self.kube_client.update_cluster(
+                "magnum-system",
+                cluster.stack_id,
+                capi_cluster_obj,
+                dry_run=True,
+            )
+            resources.apply_cluster_from_magnum_cluster(
+                context, self.kube_client, self.k8s_api, cluster
+            )
+
+            cni_snapshot = self.rust_driver.snapshot_cluster_cni(cluster.stack_id)
+            cni_mutated = True
+            self.rust_driver.upgrade_cluster(
+                cluster, is_single_node=is_single_node, apply_cluster_class=False
+            )
+
+            self.kube_client.update_cluster(
+                "magnum-system",
+                cluster.stack_id,
+                capi_cluster_obj,
+            )
+        except Exception:
+            # Always restore in-memory cluster fields first so Magnum's conductor
+            # cannot commit aborted template/label changes even if a downstream
+            # rollback step raises.
+            cluster.cluster_template_id = old_template_id
+            if old_template is not None:
+                cluster.cluster_template = old_template
+            cluster.labels = old_labels
+            if hasattr(cluster, "obj_reset_changes"):
+                cluster.obj_reset_changes(
+                    ["cluster_template_id", "cluster_template", "labels"],
+                    recursive=True,
+                )
+            if cni_mutated:
+                try:
+                    self.rust_driver.restore_cluster_cni(cluster.stack_id, cni_snapshot)
+                except Exception:
+                    LOG.warning(
+                        "Failed to roll back ClusterCNI for cluster %s after upgrade failure.",
+                        cluster.uuid,
+                        exc_info=True,
+                    )
+            for ng, orig_status, orig_image_id, orig_labels in mutated_nodegroups:
+                try:
+                    ng.status = orig_status
+                    ng.image_id = orig_image_id
+                    ng.labels = orig_labels
+                    ng.save()
+                except Exception:
+                    LOG.warning(
+                        "Failed to roll back nodegroup %s for cluster %s after upgrade failure.",
+                        ng.name,
+                        cluster.uuid,
+                        exc_info=True,
+                    )
+            raise
 
         # NOTE(mnaser): We do not save the cluster object here because the Magnum driver
         #               will save the object that it passed to us here.
@@ -631,6 +990,9 @@ class BaseDriver(driver.Driver):
         ].append(resources.mutate_machine_deployment(context, cluster, nodegroup))
 
         utils.kube_apply_patch(cluster_resource)
+        self._reconcile_cni_node_sizing(
+            cluster, updated_nodegroup=nodegroup, best_effort=True
+        )
 
     def update_nodegroups_status(
         self, context, cluster: magnum_objects.Cluster
@@ -804,6 +1166,14 @@ class BaseDriver(driver.Driver):
             # Normal update for other changes
             cluster_resource.set_machine_deployment_spec(nodegroup.name, target_md_spec)
 
+        scaling_to_single_node = self._target_is_single_node(
+            cluster, updated_nodegroup=nodegroup
+        )
+        if scaling_to_single_node:
+            self._reconcile_cni_node_sizing(
+                cluster, updated_nodegroup=nodegroup, best_effort=False
+            )
+
         utils.kube_apply_patch(cluster_resource)
 
         nodegroup.status = fields.ClusterStatus.UPDATE_IN_PROGRESS
@@ -811,6 +1181,11 @@ class BaseDriver(driver.Driver):
 
         cluster.status = fields.ClusterStatus.UPDATE_IN_PROGRESS
         cluster.save()
+
+        if not scaling_to_single_node:
+            self._reconcile_cni_node_sizing(
+                cluster, updated_nodegroup=nodegroup, best_effort=True
+            )
 
     @cluster_lock_wrapper
     def delete_nodegroup(
@@ -851,7 +1226,20 @@ class BaseDriver(driver.Driver):
             md_index
         ]
 
+        scaling_to_single_node = self._target_is_single_node(
+            cluster, updated_nodegroup=nodegroup
+        )
+        if scaling_to_single_node:
+            self._reconcile_cni_node_sizing(
+                cluster, updated_nodegroup=nodegroup, best_effort=False
+            )
+
         utils.kube_apply_patch(cluster_resource)
+
+        if not scaling_to_single_node:
+            self._reconcile_cni_node_sizing(
+                cluster, updated_nodegroup=nodegroup, best_effort=True
+            )
 
     @cluster_lock_wrapper
     def get_monitor(self, context, cluster: magnum_objects.Cluster):

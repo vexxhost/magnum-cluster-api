@@ -13,6 +13,7 @@
 # under the License.
 
 import re
+from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 import openstack
@@ -30,7 +31,7 @@ from oslo_utils import uuidutils  # type: ignore
 from oslo_versionedobjects import fields as ovo_fields  # type: ignore
 from responses import matchers
 
-from magnum_cluster_api import driver, exceptions, objects, resources
+from magnum_cluster_api import driver, exceptions, magnum_cluster_api, objects, resources
 
 
 def test_base_driver_does_not_need_trust():
@@ -92,6 +93,1465 @@ def test_update_cluster_status_without_capi_conditions(
     assert cluster_obj.status == cluster_status
     assert cluster_obj.status_reason == "CAPI pending"
     cluster_obj.save.assert_called_once_with()
+
+
+def _ready_capi_cluster(mocker, kube_tag="v1.34.8", extra_conditions=None):
+    conditions = [
+        {"type": "ControlPlaneReady", "status": "True"},
+        {"type": "InfrastructureReady", "status": "True"},
+        {"type": "Ready", "status": "True"},
+    ]
+    if extra_conditions:
+        conditions.extend(extra_conditions)
+    return mocker.Mock(
+        obj={
+            "spec": {
+                "controlPlaneEndpoint": {"host": "10.0.0.10", "port": 6443},
+                "topology": {"version": kube_tag},
+            },
+            "status": {"conditions": conditions},
+        },
+        events=[],
+        openstack_cluster=None,
+    )
+
+
+def _setup_status_poll(
+    mocker,
+    ubuntu_driver,
+    cluster_obj,
+    cluster_status,
+    capi_cluster,
+    cni_status,
+    master_status=None,
+    worker_nodegroups=None,
+):
+    cluster_obj.status = cluster_status
+    cluster_obj.stack_id = "kube-abcde"
+    cluster_obj.refresh = mocker.MagicMock()
+    if master_status is None:
+        master_status = (
+            fields.ClusterStatus.CREATE_COMPLETE
+            if cluster_status == fields.ClusterStatus.CREATE_IN_PROGRESS
+            else fields.ClusterStatus.UPDATE_COMPLETE
+        )
+    cluster_obj.default_ng_master.status = master_status
+    cluster_obj.default_ng_master.save.reset_mock()
+    ubuntu_driver._kube_client = mocker.MagicMock()
+    ubuntu_driver.rust_driver.get_cluster_cni_status.return_value = cni_status
+
+    mocker.patch.object(
+        ubuntu_driver,
+        "update_cluster_control_plane_status",
+        return_value=cluster_obj.default_ng_master,
+    )
+    mocker.patch.object(
+        ubuntu_driver,
+        "update_nodegroups_status",
+        return_value=worker_nodegroups if worker_nodegroups is not None else [],
+    )
+    mocker.patch("magnum_cluster_api.clients.get_openstack_api")
+    mocker.patch(
+        "magnum_cluster_api.resources.Cluster"
+    ).return_value.get_or_none.return_value = capi_cluster
+
+
+@pytest.mark.parametrize(
+    "cluster_status,expected_complete",
+    [
+        (fields.ClusterStatus.CREATE_IN_PROGRESS, fields.ClusterStatus.CREATE_COMPLETE),
+        (fields.ClusterStatus.UPDATE_IN_PROGRESS, fields.ClusterStatus.UPDATE_COMPLETE),
+    ],
+)
+def test_update_cluster_status_waits_for_cni_ready(
+    mocker,
+    context,
+    mock_rust_driver,
+    ubuntu_driver,
+    cluster_obj,
+    cluster_status,
+    expected_complete,
+):
+    capi_cluster = _ready_capi_cluster(mocker)
+    _setup_status_poll(
+        mocker,
+        ubuntu_driver,
+        cluster_obj,
+        cluster_status,
+        capi_cluster,
+        cni_status={
+            "ready": False,
+            "terminal_failure": False,
+            "reason": "Upgrading",
+            "message": "ClusterCNI Upgrading: upgrading cilium to 1.19.11",
+        },
+    )
+
+    ubuntu_driver.update_cluster_status(context, cluster_obj)
+
+    assert cluster_obj.status == cluster_status
+    assert (
+        cluster_obj.status_reason == "ClusterCNI Upgrading: upgrading cilium to 1.19.11"
+    )
+    cluster_obj.save.assert_called_once_with()
+
+    # Once ClusterCNI reports Ready, the cluster completes and clears status_reason.
+    cluster_obj.save.reset_mock()
+    ubuntu_driver.rust_driver.get_cluster_cni_status.return_value = {
+        "ready": True,
+        "terminal_failure": False,
+        "reason": "Ready",
+        "message": None,
+    }
+
+    ubuntu_driver.update_cluster_status(context, cluster_obj)
+
+    assert cluster_obj.status == expected_complete
+    assert cluster_obj.status_reason is None
+    cluster_obj.save.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    "cluster_status,expected_failed",
+    [
+        (fields.ClusterStatus.CREATE_IN_PROGRESS, fields.ClusterStatus.CREATE_FAILED),
+        (fields.ClusterStatus.UPDATE_IN_PROGRESS, fields.ClusterStatus.UPDATE_FAILED),
+    ],
+)
+def test_update_cluster_status_fails_fast_on_terminal_cni_error(
+    mocker,
+    context,
+    mock_rust_driver,
+    ubuntu_driver,
+    cluster_obj,
+    worker_node_group_obj,
+    cluster_status,
+    expected_failed,
+):
+    worker_node_group_obj.status = cluster_status
+    worker_node_group_obj.save.reset_mock()
+    capi_cluster = mocker.Mock(obj={})
+    _setup_status_poll(
+        mocker,
+        ubuntu_driver,
+        cluster_obj,
+        cluster_status,
+        capi_cluster,
+        cni_status={
+            "ready": False,
+            "terminal_failure": True,
+            "reason": "DowngradeRejected",
+            "message": "ClusterCNI DowngradeRejected: 1.15.3 is older than 1.18.17",
+        },
+        master_status=cluster_status,
+        worker_nodegroups=[worker_node_group_obj],
+    )
+
+    ubuntu_driver.update_cluster_status(context, cluster_obj)
+
+    expected_reason = "ClusterCNI DowngradeRejected: 1.15.3 is older than 1.18.17"
+    assert cluster_obj.status == expected_failed
+    assert cluster_obj.status_reason == expected_reason
+    cluster_obj.save.assert_called_once_with()
+    assert cluster_obj.default_ng_master.status == expected_failed
+    assert cluster_obj.default_ng_master.status_reason == expected_reason
+    cluster_obj.default_ng_master.save.assert_called_once_with()
+    assert worker_node_group_obj.status == expected_failed
+    assert worker_node_group_obj.status_reason == expected_reason
+    worker_node_group_obj.save.assert_called_once_with()
+
+
+def test_update_cluster_status_terminal_cni_error_runs_before_nodegroup_status(
+    mocker,
+    context,
+    mock_rust_driver,
+    ubuntu_driver,
+    cluster_obj,
+    worker_node_group_obj,
+):
+    """Nodegroups must not flip to UPDATE_COMPLETE before terminal CNI check."""
+    cluster_obj.status = fields.ClusterStatus.UPDATE_IN_PROGRESS
+    cluster_obj.stack_id = "kube-abcde"
+    cluster_obj.refresh = mocker.MagicMock()
+    cluster_obj.default_ng_master.status = fields.ClusterStatus.UPDATE_IN_PROGRESS
+    cluster_obj.default_ng_master.save.reset_mock()
+    worker_node_group_obj.status = fields.ClusterStatus.UPDATE_IN_PROGRESS
+    worker_node_group_obj.save.reset_mock()
+
+    ubuntu_driver._kube_client = mocker.MagicMock()
+    ubuntu_driver.rust_driver.get_cluster_cni_status.return_value = {
+        "ready": False,
+        "terminal_failure": True,
+        "reason": "DowngradeRejected",
+        "message": "ClusterCNI DowngradeRejected: 1.15.3 is older than 1.18.17",
+    }
+    mocker.patch("magnum_cluster_api.clients.get_openstack_api")
+    mocker.patch(
+        "magnum_cluster_api.resources.Cluster"
+    ).return_value.get_or_none.return_value = mocker.Mock(obj={})
+    # Even if KCP looks untouched/ready, update_cluster_control_plane_status must
+    # not be called before failing the cluster and its nodegroups.
+    cp_spy = mocker.spy(ubuntu_driver, "update_cluster_control_plane_status")
+    ng_spy = mocker.spy(ubuntu_driver, "update_nodegroups_status")
+
+    ubuntu_driver.update_cluster_status(context, cluster_obj)
+
+    cp_spy.assert_not_called()
+    ng_spy.assert_not_called()
+    assert cluster_obj.status == fields.ClusterStatus.UPDATE_FAILED
+    assert cluster_obj.default_ng_master.status == fields.ClusterStatus.UPDATE_FAILED
+    assert worker_node_group_obj.status == fields.ClusterStatus.UPDATE_FAILED
+
+
+def test_update_cluster_status_waits_when_capi_observed_generation_stale(
+    mocker,
+    context,
+    mock_rust_driver,
+    ubuntu_driver,
+    cluster_obj,
+):
+    capi_cluster = _ready_capi_cluster(mocker)
+    capi_cluster.obj["metadata"] = {"generation": 3}
+    capi_cluster.obj["status"]["observedGeneration"] = 2
+    _setup_status_poll(
+        mocker,
+        ubuntu_driver,
+        cluster_obj,
+        fields.ClusterStatus.UPDATE_IN_PROGRESS,
+        capi_cluster,
+        cni_status={
+            "ready": True,
+            "terminal_failure": False,
+            "upgrade_compatible": True,
+            "reason": "Ready",
+            "message": None,
+        },
+    )
+
+    ubuntu_driver.update_cluster_status(context, cluster_obj)
+
+    assert cluster_obj.status == fields.ClusterStatus.UPDATE_IN_PROGRESS
+    cluster_obj.save.assert_not_called()
+
+
+def test_update_cluster_status_waits_when_v1beta2_topology_generation_stale(
+    mocker,
+    context,
+    mock_rust_driver,
+    ubuntu_driver,
+    cluster_obj,
+):
+    """ClusterReconciler can advance status.observedGeneration before ClusterTopologyReconciler."""
+    capi_cluster = _ready_capi_cluster(mocker)
+    capi_cluster.obj["metadata"] = {"generation": 3}
+    capi_cluster.obj["status"]["observedGeneration"] = 3
+    capi_cluster.obj["status"]["v1beta2"] = {
+        "conditions": [
+            {
+                "type": "TopologyReconciled",
+                "status": "True",
+                "observedGeneration": 2,
+            }
+        ]
+    }
+    _setup_status_poll(
+        mocker,
+        ubuntu_driver,
+        cluster_obj,
+        fields.ClusterStatus.UPDATE_IN_PROGRESS,
+        capi_cluster,
+        cni_status={
+            "ready": True,
+            "terminal_failure": False,
+            "upgrade_compatible": True,
+            "reason": "Ready",
+            "message": None,
+        },
+    )
+
+    ubuntu_driver.update_cluster_status(context, cluster_obj)
+
+    assert cluster_obj.status == fields.ClusterStatus.UPDATE_IN_PROGRESS
+    cluster_obj.save.assert_not_called()
+
+
+def test_update_cluster_control_plane_status_waits_for_target_version(
+    mocker,
+    context,
+    mock_rust_driver,
+    ubuntu_driver,
+    cluster_obj,
+):
+    cluster_obj.labels = {"kube_tag": "v1.34.8"}
+    cluster_obj.default_ng_master.status = fields.ClusterStatus.UPDATE_IN_PROGRESS
+    cluster_obj.default_ng_master.node_count = 1
+    kcp = mocker.Mock(
+        obj={
+            "metadata": {"generation": 2},
+            "spec": {"version": "v1.33.12"},
+            "status": {
+                "observedGeneration": 2,
+                "version": "v1.33.12",
+                "replicas": 1,
+                "updatedReplicas": 1,
+                "ready": True,
+            },
+        }
+    )
+    mocker.patch(
+        "magnum_cluster_api.resources.get_kubeadm_control_plane", return_value=kcp
+    )
+
+    ng = ubuntu_driver.update_cluster_control_plane_status(context, cluster_obj)
+
+    assert ng.status == fields.ClusterStatus.UPDATE_IN_PROGRESS
+
+
+def test_update_cluster_status_ignores_unrelated_extension_hook_failure(
+    mocker,
+    context,
+    mock_rust_driver,
+    ubuntu_driver,
+    cluster_obj,
+):
+    capi_cluster = _ready_capi_cluster(
+        mocker,
+        extra_conditions=[
+            {
+                "type": "TopologyReconciled",
+                "status": "False",
+                "reason": "TopologyReconcileFailed",
+                "message": (
+                    'failed to call extension handler "generate-patches.other-ext": '
+                    "got failure response, please check controller logs for errors"
+                ),
+            }
+        ],
+    )
+    _setup_status_poll(
+        mocker,
+        ubuntu_driver,
+        cluster_obj,
+        fields.ClusterStatus.UPDATE_IN_PROGRESS,
+        capi_cluster,
+        cni_status={
+            "ready": True,
+            "terminal_failure": False,
+            "upgrade_compatible": False,
+            "reason": "Ready",
+            "message": "ClusterCNI Incompatible: calico v3.31.7 does not support Kubernetes 1.36.0",
+        },
+    )
+
+    ubuntu_driver.update_cluster_status(context, cluster_obj)
+
+    assert cluster_obj.status == fields.ClusterStatus.UPDATE_IN_PROGRESS
+
+
+def _utc_iso(seconds_ago: int) -> str:
+    return (
+        (datetime.now(timezone.utc) - timedelta(seconds=seconds_ago))
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+
+
+def test_update_cluster_status_fails_fast_on_before_cluster_upgrade_even_while_rolling(
+    mocker,
+    context,
+    mock_rust_driver,
+    ubuntu_driver,
+    cluster_obj,
+    worker_node_group_obj,
+):
+    worker_node_group_obj.status = fields.ClusterStatus.UPDATE_IN_PROGRESS
+    worker_node_group_obj.save.reset_mock()
+    capi_cluster = _ready_capi_cluster(
+        mocker,
+        extra_conditions=[
+            {
+                "type": "TopologyReconciled",
+                "status": "False",
+                "reason": "TopologyReconcileFailed",
+                "lastTransitionTime": _utc_iso(60),
+                "message": (
+                    'failed to call extension handler "before-cluster-upgrade.capi-cni": '
+                    "got failure response, please check controller logs for errors"
+                ),
+            }
+        ],
+    )
+    _setup_status_poll(
+        mocker,
+        ubuntu_driver,
+        cluster_obj,
+        fields.ClusterStatus.UPDATE_IN_PROGRESS,
+        capi_cluster,
+        cni_status={
+            "ready": False,
+            "generation_current": True,
+            "terminal_failure": False,
+            "upgrade_compatible": False,
+            "reason": "Upgrading",
+            "message": "ClusterCNI Upgrading: upgrading calico from v3.29.7 to v3.32.4",
+        },
+        master_status=fields.ClusterStatus.UPDATE_IN_PROGRESS,
+        worker_nodegroups=[worker_node_group_obj],
+    )
+
+    # First poll records the hook failure reason without failing immediately.
+    ubuntu_driver.update_cluster_status(context, cluster_obj)
+    assert cluster_obj.status == fields.ClusterStatus.UPDATE_IN_PROGRESS
+    assert "before-cluster-upgrade.capi-cni" in cluster_obj.status_reason
+
+    # Second consecutive poll after grace window confirms persistent failure.
+    ubuntu_driver.update_cluster_status(context, cluster_obj)
+    assert cluster_obj.status == fields.ClusterStatus.UPDATE_FAILED
+    assert "before-cluster-upgrade.capi-cni" in cluster_obj.status_reason
+    assert worker_node_group_obj.status == fields.ClusterStatus.UPDATE_FAILED
+
+
+def test_update_cluster_status_holds_recent_hook_failure_within_grace_window(
+    mocker,
+    context,
+    mock_rust_driver,
+    ubuntu_driver,
+    cluster_obj,
+):
+    """Recent hook failures within the grace window must stay UPDATE_IN_PROGRESS even across rapid polls."""
+    capi_cluster = _ready_capi_cluster(
+        mocker,
+        extra_conditions=[
+            {
+                "type": "TopologyReconciled",
+                "status": "False",
+                "reason": "TopologyReconcileFailed",
+                "lastTransitionTime": _utc_iso(5),
+                "message": (
+                    'failed to call extension handler "before-cluster-upgrade.capi-cni": '
+                    "got failure response, please check controller logs for errors"
+                ),
+            }
+        ],
+    )
+    _setup_status_poll(
+        mocker,
+        ubuntu_driver,
+        cluster_obj,
+        fields.ClusterStatus.UPDATE_IN_PROGRESS,
+        capi_cluster,
+        cni_status={
+            "ready": True,
+            "generation_current": True,
+            "terminal_failure": False,
+            "upgrade_compatible": False,
+            "reason": "Ready",
+            "message": "ClusterCNI Incompatible: cilium 1.17.18 does not support Kubernetes 1.34.8",
+        },
+    )
+
+    ubuntu_driver.update_cluster_status(context, cluster_obj)
+    ubuntu_driver.update_cluster_status(context, cluster_obj)
+
+    assert cluster_obj.status == fields.ClusterStatus.UPDATE_IN_PROGRESS
+    assert (
+        cluster_obj.status_reason
+        == "ClusterCNI Incompatible: cilium 1.17.18 does not support Kubernetes 1.34.8"
+    )
+
+
+def test_update_cluster_status_ignores_before_cluster_upgrade_when_cni_gen_stale(
+    mocker,
+    context,
+    mock_rust_driver,
+    ubuntu_driver,
+    cluster_obj,
+):
+    """Stale informer-cache hook failure while ClusterCNI generation is unobserved must not fail."""
+    capi_cluster = _ready_capi_cluster(
+        mocker,
+        extra_conditions=[
+            {
+                "type": "TopologyReconciled",
+                "status": "False",
+                "reason": "TopologyReconcileFailed",
+                "message": (
+                    'failed to call extension handler "before-cluster-upgrade.capi-cni": '
+                    "got failure response, please check controller logs for errors"
+                ),
+            }
+        ],
+    )
+    _setup_status_poll(
+        mocker,
+        ubuntu_driver,
+        cluster_obj,
+        fields.ClusterStatus.UPDATE_IN_PROGRESS,
+        capi_cluster,
+        cni_status={
+            "ready": False,
+            "generation_current": False,
+            "terminal_failure": False,
+            "upgrade_compatible": None,
+            "reason": "Pending",
+            "message": "ClusterCNI Pending: waiting for CNI controller to reconcile",
+        },
+    )
+
+    ubuntu_driver.update_cluster_status(context, cluster_obj)
+
+    assert cluster_obj.status == fields.ClusterStatus.UPDATE_IN_PROGRESS
+
+
+def test_update_cluster_status_uses_v1beta2_topology_reconciled_fallback(
+    mocker,
+    context,
+    mock_rust_driver,
+    ubuntu_driver,
+    cluster_obj,
+    worker_node_group_obj,
+):
+    worker_node_group_obj.status = fields.ClusterStatus.UPDATE_IN_PROGRESS
+    worker_node_group_obj.save.reset_mock()
+    capi_cluster = _ready_capi_cluster(mocker)
+    capi_cluster.obj["metadata"] = {"generation": 2}
+    capi_cluster.obj["status"]["observedGeneration"] = 2
+    capi_cluster.obj["status"]["v1beta2"] = {
+        "conditions": [
+            {
+                "type": "TopologyReconciled",
+                "status": "False",
+                "reason": "ReconcileFailed",
+                "observedGeneration": 2,
+                "lastTransitionTime": _utc_iso(60),
+                "message": (
+                    'failed to call extension handler "before-cluster-upgrade.capi-cni": '
+                    "got failure response, please check controller logs for errors"
+                ),
+            }
+        ]
+    }
+    _setup_status_poll(
+        mocker,
+        ubuntu_driver,
+        cluster_obj,
+        fields.ClusterStatus.UPDATE_IN_PROGRESS,
+        capi_cluster,
+        cni_status={
+            "ready": True,
+            "generation_current": True,
+            "terminal_failure": False,
+            "upgrade_compatible": False,
+            "reason": "Ready",
+            "message": "ClusterCNI Incompatible: cilium 1.17.18 does not support Kubernetes 1.34.8",
+        },
+        master_status=fields.ClusterStatus.UPDATE_IN_PROGRESS,
+        worker_nodegroups=[worker_node_group_obj],
+    )
+
+    ubuntu_driver.update_cluster_status(context, cluster_obj)
+    assert cluster_obj.status == fields.ClusterStatus.UPDATE_IN_PROGRESS
+    ubuntu_driver.update_cluster_status(context, cluster_obj)
+
+    assert cluster_obj.status == fields.ClusterStatus.UPDATE_FAILED
+    assert worker_node_group_obj.status == fields.ClusterStatus.UPDATE_FAILED
+
+
+def test_update_cluster_control_plane_status_normalizes_leading_v_in_kube_tag(
+    mocker,
+    context,
+    mock_rust_driver,
+    ubuntu_driver,
+    cluster_obj,
+):
+    cluster_obj.labels = {"kube_tag": "1.34.8"}
+    cluster_obj.default_ng_master.status = fields.ClusterStatus.UPDATE_IN_PROGRESS
+    cluster_obj.default_ng_master.node_count = 1
+    kcp = mocker.Mock(
+        obj={
+            "metadata": {"generation": 2},
+            "spec": {"version": "v1.34.8"},
+            "status": {
+                "observedGeneration": 2,
+                "version": "v1.34.8",
+                "replicas": 1,
+                "updatedReplicas": 1,
+                "ready": True,
+            },
+        }
+    )
+    mocker.patch(
+        "magnum_cluster_api.resources.get_kubeadm_control_plane", return_value=kcp
+    )
+
+    ng = ubuntu_driver.update_cluster_control_plane_status(context, cluster_obj)
+
+    assert ng.status == fields.ClusterStatus.UPDATE_COMPLETE
+
+
+def test_cni_only_upgrade_holds_nodegroups_until_cni_ready_or_failed(
+    mocker,
+    context,
+    mock_rust_driver,
+    ubuntu_driver,
+    cluster_obj,
+    worker_node_group_obj,
+):
+    """Two-poll CNI-only upgrade: poll 1 Pending must not flip nodegroups to COMPLETE before poll 2 fails."""
+    cluster_obj.status = fields.ClusterStatus.UPDATE_IN_PROGRESS
+    cluster_obj.stack_id = "kube-abcde"
+    cluster_obj.refresh = mocker.MagicMock()
+    cluster_obj.default_ng_master.status = fields.ClusterStatus.UPDATE_IN_PROGRESS
+    cluster_obj.default_ng_master.save.reset_mock()
+    worker_node_group_obj.status = fields.ClusterStatus.UPDATE_IN_PROGRESS
+    worker_node_group_obj.save.reset_mock()
+
+    capi_cluster = _ready_capi_cluster(mocker)
+    ubuntu_driver._kube_client = mocker.MagicMock()
+    mocker.patch("magnum_cluster_api.clients.get_openstack_api")
+    mocker.patch(
+        "magnum_cluster_api.resources.Cluster"
+    ).return_value.get_or_none.return_value = capi_cluster
+    cp_spy = mocker.spy(ubuntu_driver, "update_cluster_control_plane_status")
+    ng_spy = mocker.spy(ubuntu_driver, "update_nodegroups_status")
+
+    # Poll 1: CNI Pending/Upgrading
+    ubuntu_driver.rust_driver.get_cluster_cni_status.return_value = {
+        "ready": False,
+        "generation_current": False,
+        "terminal_failure": False,
+        "reason": "Pending",
+        "message": "ClusterCNI Pending: waiting for CNI controller to reconcile",
+    }
+    ubuntu_driver.update_cluster_status(context, cluster_obj)
+
+    cp_spy.assert_not_called()
+    ng_spy.assert_not_called()
+    assert cluster_obj.status == fields.ClusterStatus.UPDATE_IN_PROGRESS
+    assert (
+        cluster_obj.default_ng_master.status == fields.ClusterStatus.UPDATE_IN_PROGRESS
+    )
+    assert worker_node_group_obj.status == fields.ClusterStatus.UPDATE_IN_PROGRESS
+
+    # Poll 2: CNI hits terminal failure -> cluster AND all nodegroups fail cleanly
+    ubuntu_driver.rust_driver.get_cluster_cni_status.return_value = {
+        "ready": False,
+        "generation_current": True,
+        "terminal_failure": True,
+        "reason": "DowngradeRejected",
+        "message": "ClusterCNI DowngradeRejected: 1.15.3 is older than 1.18.17",
+    }
+    ubuntu_driver.update_cluster_status(context, cluster_obj)
+
+    assert cluster_obj.status == fields.ClusterStatus.UPDATE_FAILED
+    assert cluster_obj.default_ng_master.status == fields.ClusterStatus.UPDATE_FAILED
+    assert worker_node_group_obj.status == fields.ClusterStatus.UPDATE_FAILED
+
+
+@pytest.mark.parametrize(
+    "failed_status",
+    [
+        fields.ClusterStatus.CREATE_FAILED,
+        fields.ClusterStatus.UPDATE_FAILED,
+        fields.ClusterStatus.DELETE_IN_PROGRESS,
+    ],
+)
+def test_update_cluster_control_plane_status_preserves_failed_and_deleting_master(
+    mocker,
+    context,
+    mock_rust_driver,
+    ubuntu_driver,
+    cluster_obj,
+    failed_status,
+):
+    cluster_obj.labels = {"kube_tag": "v1.34.8"}
+    cluster_obj.default_ng_master.status = failed_status
+    cluster_obj.default_ng_master.status_reason = "ClusterCNI DowngradeRejected"
+    cluster_obj.default_ng_master.save.reset_mock()
+    get_kcp = mocker.patch("magnum_cluster_api.resources.get_kubeadm_control_plane")
+
+    ng = ubuntu_driver.update_cluster_control_plane_status(context, cluster_obj)
+
+    get_kcp.assert_not_called()
+    assert ng.status == failed_status
+    assert ng.status_reason == "ClusterCNI DowngradeRejected"
+    ng.save.assert_not_called()
+
+
+def test_fail_cluster_and_nodegroups_handles_deleting_nodegroup(mocker, cluster_obj):
+    cluster_obj.status = fields.ClusterStatus.UPDATE_IN_PROGRESS
+    deleting_ng = mocker.Mock(status=fields.ClusterStatus.DELETE_IN_PROGRESS)
+
+    driver.BaseDriver._fail_cluster_and_nodegroups(
+        cluster_obj, [deleting_ng], "ClusterCNI UnknownVersion: bad"
+    )
+
+    assert deleting_ng.status == fields.ClusterStatus.DELETE_FAILED
+    assert deleting_ng.status_reason == "ClusterCNI UnknownVersion: bad"
+    deleting_ng.save.assert_called_once_with()
+    assert cluster_obj.status == fields.ClusterStatus.UPDATE_FAILED
+
+
+def test_update_cluster_status_waits_on_chained_upgrade_hook_blocking(
+    mocker,
+    context,
+    mock_rust_driver,
+    ubuntu_driver,
+    cluster_obj,
+):
+    """During a chained upgrade, LifecycleHookBlocking + UpgradeCompatible=False is transient."""
+    capi_cluster = _ready_capi_cluster(
+        mocker,
+        extra_conditions=[
+            {
+                "type": "TopologyReconciled",
+                "status": "False",
+                "reason": "LifecycleHookBlocking",
+                "message": "BeforeControlPlaneUpgrade hook requested retry",
+            }
+        ],
+    )
+    _setup_status_poll(
+        mocker,
+        ubuntu_driver,
+        cluster_obj,
+        fields.ClusterStatus.UPDATE_IN_PROGRESS,
+        capi_cluster,
+        cni_status={
+            "ready": True,
+            "terminal_failure": False,
+            "upgrade_compatible": False,
+            "reason": "Ready",
+            "message": "ClusterCNI Incompatible: calico v3.31.7 does not support Kubernetes 1.36.0",
+        },
+    )
+
+    ubuntu_driver.update_cluster_status(context, cluster_obj)
+
+    assert cluster_obj.status == fields.ClusterStatus.UPDATE_IN_PROGRESS
+    assert "BeforeControlPlaneUpgrade hook requested retry" in cluster_obj.status_reason
+
+
+def test_update_cluster_status_fails_fast_when_hook_rejects_incompatible_cni(
+    mocker,
+    context,
+    mock_rust_driver,
+    ubuntu_driver,
+    cluster_obj,
+    worker_node_group_obj,
+):
+    worker_node_group_obj.status = fields.ClusterStatus.UPDATE_IN_PROGRESS
+    worker_node_group_obj.save.reset_mock()
+    capi_cluster = _ready_capi_cluster(
+        mocker,
+        extra_conditions=[
+            {
+                "type": "TopologyReconciled",
+                "status": "False",
+                "reason": "TopologyReconcileFailed",
+                "lastTransitionTime": _utc_iso(60),
+                "message": (
+                    'failed to call extension handler "before-cluster-upgrade.capi-cni": '
+                    "got failure response, please check controller logs for errors"
+                ),
+            }
+        ],
+    )
+    _setup_status_poll(
+        mocker,
+        ubuntu_driver,
+        cluster_obj,
+        fields.ClusterStatus.UPDATE_IN_PROGRESS,
+        capi_cluster,
+        cni_status={
+            "ready": True,
+            "generation_current": True,
+            "terminal_failure": False,
+            "upgrade_compatible": False,
+            "reason": "Ready",
+            "message": "ClusterCNI Incompatible: cilium 1.17.18 does not support Kubernetes 1.34.8",
+        },
+        master_status=fields.ClusterStatus.UPDATE_IN_PROGRESS,
+        worker_nodegroups=[worker_node_group_obj],
+    )
+
+    expected_reason = (
+        "ClusterCNI Incompatible: cilium 1.17.18 does not support Kubernetes 1.34.8"
+    )
+    ubuntu_driver.update_cluster_status(context, cluster_obj)
+    assert cluster_obj.status == fields.ClusterStatus.UPDATE_IN_PROGRESS
+    assert cluster_obj.status_reason == expected_reason
+
+    ubuntu_driver.update_cluster_status(context, cluster_obj)
+    assert cluster_obj.status == fields.ClusterStatus.UPDATE_FAILED
+    assert cluster_obj.status_reason == expected_reason
+    assert cluster_obj.default_ng_master.status == fields.ClusterStatus.UPDATE_FAILED
+    assert worker_node_group_obj.status == fields.ClusterStatus.UPDATE_FAILED
+
+
+def test_update_cluster_status_surfaces_cni_reason_while_capi_pending(
+    mocker,
+    context,
+    mock_rust_driver,
+    ubuntu_driver,
+    cluster_obj,
+):
+    capi_cluster = mocker.Mock(
+        obj={"status": {"conditions": []}},
+        events=[],
+        openstack_cluster=None,
+    )
+    _setup_status_poll(
+        mocker,
+        ubuntu_driver,
+        cluster_obj,
+        fields.ClusterStatus.CREATE_IN_PROGRESS,
+        capi_cluster,
+        cni_status={
+            "ready": False,
+            "terminal_failure": False,
+            "reason": "Installing",
+            "message": "ClusterCNI Installing: installing calico v3.32.4",
+        },
+    )
+
+    ubuntu_driver.update_cluster_status(context, cluster_obj)
+
+    assert cluster_obj.status == fields.ClusterStatus.CREATE_IN_PROGRESS
+    assert "ClusterCNI Installing: installing calico v3.32.4" in (
+        cluster_obj.status_reason
+    )
+
+
+def test_update_cluster_status_allows_legacy_cluster_without_clustercni(
+    mocker,
+    context,
+    mock_rust_driver,
+    ubuntu_driver,
+    cluster_obj,
+):
+    capi_cluster = _ready_capi_cluster(mocker)
+    _setup_status_poll(
+        mocker,
+        ubuntu_driver,
+        cluster_obj,
+        fields.ClusterStatus.UPDATE_IN_PROGRESS,
+        capi_cluster,
+        cni_status=None,
+    )
+
+    ubuntu_driver.update_cluster_status(context, cluster_obj)
+
+    assert cluster_obj.status == fields.ClusterStatus.UPDATE_COMPLETE
+    assert cluster_obj.status_reason is None
+
+
+@pytest.mark.parametrize(
+    "network_driver,tag_key,old_tpl_labels,cluster_labels,new_tpl_labels,expected_labels",
+    [
+        # New template sets explicit CNI pin
+        (
+            "cilium",
+            "cilium_tag",
+            {},
+            {"kube_tag": "v1.33.12"},
+            {"kube_tag": "v1.34.8", "cilium_tag": "1.19"},
+            {"kube_tag": "v1.34.8", "cilium_tag": "1.19"},
+        ),
+        # Cluster inherited pin from old template; new auto-managed template drops it
+        (
+            "cilium",
+            "cilium_tag",
+            {"kube_tag": "v1.33.12", "cilium_tag": "v1.15.3"},
+            {"kube_tag": "v1.33.12", "cilium_tag": "v1.15.3"},
+            {"kube_tag": "v1.34.8"},
+            {"kube_tag": "v1.34.8"},
+        ),
+        # Explicit cluster-level pin (absent on old template) survives auto-managed template
+        (
+            "cilium",
+            "cilium_tag",
+            {"kube_tag": "v1.33.12"},
+            {"kube_tag": "v1.33.12", "cilium_tag": "1.18.17"},
+            {"kube_tag": "v1.34.8"},
+            {"kube_tag": "v1.34.8", "cilium_tag": "1.18.17"},
+        ),
+        # New template explicitly unpins with empty string
+        (
+            "calico",
+            "calico_tag",
+            {"kube_tag": "v1.33.12"},
+            {"kube_tag": "v1.33.12", "calico_tag": "v3.31.7"},
+            {"kube_tag": "v1.34.8", "calico_tag": ""},
+            {"kube_tag": "v1.34.8"},
+        ),
+    ],
+)
+def test_upgrade_cluster_syncs_cni_labels(
+    mocker,
+    context,
+    mock_rust_driver,
+    ubuntu_driver,
+    cluster_obj,
+    network_driver,
+    tag_key,
+    old_tpl_labels,
+    cluster_labels,
+    new_tpl_labels,
+    expected_labels,
+):
+    old_template = utils.get_test_cluster_template(
+        context,
+        network_driver=network_driver,
+        labels=dict(old_tpl_labels),
+    )
+    new_template = utils.get_test_cluster_template(
+        context,
+        uuid=uuidutils.generate_uuid(),
+        network_driver=network_driver,
+        labels=dict(new_tpl_labels),
+    )
+    cluster_obj.cluster_template = old_template
+    cluster_obj.cluster_template_id = old_template.uuid
+    cluster_obj.labels = dict(cluster_labels)
+    cluster_obj.stack_id = "kube-abcde"
+    cluster_obj.obj_reset_changes(recursive=True)
+    for ng in cluster_obj.nodegroups:
+        ng.obj_reset_changes(recursive=True)
+        ng.save.reset_mock()
+
+    ubuntu_driver._kube_client = mocker.MagicMock()
+    ubuntu_driver.rust_driver.reset_mock()
+    mocker.patch("magnum_cluster_api.resources.apply_cluster_from_magnum_cluster")
+    mocker.patch(
+        "magnum_cluster_api.resources.Cluster.get_object", return_value={"spec": {}}
+    )
+
+    ubuntu_driver.upgrade_cluster(context, cluster_obj, new_template, None, None)
+
+    assert cluster_obj.labels == expected_labels
+    assert "labels" in cluster_obj.obj_what_changed()
+    assert "cluster_template_id" in cluster_obj.obj_what_changed()
+    assert "cluster_template" not in cluster_obj.obj_what_changed()
+    assert cluster_obj.cluster_template.uuid == new_template.uuid
+    for ng in cluster_obj.nodegroups:
+        assert ng.labels["kube_tag"] == new_tpl_labels["kube_tag"]
+        assert "labels" in ng.obj_what_changed()
+        ng.save.assert_called_once()
+    ubuntu_driver.rust_driver.upgrade_cluster.assert_called_once_with(
+        cluster_obj, is_single_node=False, apply_cluster_class=False
+    )
+
+
+def test_upgrade_cluster_rejects_network_driver_change_before_mutating_nodegroups(
+    mocker,
+    context,
+    mock_rust_driver,
+    ubuntu_driver,
+    cluster_obj,
+):
+    old_template = utils.get_test_cluster_template(
+        context,
+        network_driver="calico",
+        labels={"kube_tag": "v1.33.12"},
+    )
+    new_template = utils.get_test_cluster_template(
+        context,
+        uuid=uuidutils.generate_uuid(),
+        network_driver="cilium",
+        labels={"kube_tag": "v1.34.8"},
+    )
+    cluster_obj.cluster_template = old_template
+    cluster_obj.cluster_template_id = old_template.uuid
+    cluster_obj.stack_id = "kube-abcde"
+    cluster_obj.obj_reset_changes(recursive=True)
+    for ng in cluster_obj.nodegroups:
+        ng.save.reset_mock()
+
+    ubuntu_driver.rust_driver.reset_mock()
+
+    with pytest.raises(magnum_exception.NotSupported):
+        ubuntu_driver.upgrade_cluster(context, cluster_obj, new_template, None, None)
+
+    assert cluster_obj.obj_what_changed() == set()
+    ubuntu_driver.rust_driver.upgrade_cluster.assert_not_called()
+    for ng in cluster_obj.nodegroups:
+        ng.save.assert_not_called()
+
+
+def test_upgrade_cluster_restores_cluster_fields_on_rust_driver_failure(
+    mocker,
+    context,
+    mock_rust_driver,
+    ubuntu_driver,
+    cluster_obj,
+):
+    old_template = utils.get_test_cluster_template(
+        context,
+        network_driver="cilium",
+        labels={"kube_tag": "v1.33.12"},
+    )
+    new_template = utils.get_test_cluster_template(
+        context,
+        uuid=uuidutils.generate_uuid(),
+        network_driver="cilium",
+        labels={"kube_tag": "v1.34.8", "cilium_tag": "invalid"},
+    )
+    cluster_obj.cluster_template = old_template
+    cluster_obj.cluster_template_id = old_template.uuid
+    cluster_obj.labels = {"kube_tag": "v1.33.12"}
+    cluster_obj.stack_id = "kube-abcde"
+    cluster_obj.obj_reset_changes(recursive=True)
+    for ng in cluster_obj.nodegroups:
+        ng.save.reset_mock()
+
+    ubuntu_driver.rust_driver.reset_mock(side_effect=True)
+    ubuntu_driver.rust_driver.preflight_cluster_cni_check.side_effect = (
+        magnum_cluster_api.CniValidationError("invalid CNI version")
+    )
+
+    try:
+        with pytest.raises(magnum_exception.NotSupported, match="invalid CNI version"):
+            ubuntu_driver.upgrade_cluster(
+                context, cluster_obj, new_template, None, None
+            )
+    finally:
+        ubuntu_driver.rust_driver.preflight_cluster_cni_check.side_effect = None
+
+    assert cluster_obj.cluster_template_id == old_template.uuid
+    assert cluster_obj.cluster_template.uuid == old_template.uuid
+    assert cluster_obj.labels == {"kube_tag": "v1.33.12"}
+    assert cluster_obj.obj_what_changed() == set()
+    ubuntu_driver.rust_driver.upgrade_cluster.assert_not_called()
+    for ng in cluster_obj.nodegroups:
+        ng.save.assert_not_called()
+
+
+def test_upgrade_cluster_aborts_before_rust_upgrade_on_get_object_error(
+    mocker,
+    context,
+    mock_rust_driver,
+    ubuntu_driver,
+    cluster_obj,
+):
+    old_template = utils.get_test_cluster_template(
+        context,
+        network_driver="cilium",
+        image_id="old-image",
+        labels={"kube_tag": "v1.33.12"},
+    )
+    new_template = utils.get_test_cluster_template(
+        context,
+        uuid=uuidutils.generate_uuid(),
+        network_driver="cilium",
+        image_id="new-image",
+        labels={"kube_tag": "v1.34.8", "cilium_tag": "1.19"},
+    )
+    cluster_obj.cluster_template = old_template
+    cluster_obj.cluster_template_id = old_template.uuid
+    cluster_obj.labels = {"kube_tag": "v1.33.12"}
+    cluster_obj.stack_id = "kube-abcde"
+    cluster_obj.obj_reset_changes(recursive=True)
+    for ng in cluster_obj.nodegroups:
+        ng.status = fields.ClusterStatus.CREATE_COMPLETE
+        ng.image_id = "old-image"
+        ng.labels = {"kube_tag": "v1.33.12"}
+        ng.obj_reset_changes(recursive=True)
+        ng.save.reset_mock()
+
+    ubuntu_driver._kube_client = mocker.MagicMock()
+    ubuntu_driver.rust_driver.reset_mock(side_effect=True)
+    mocker.patch(
+        "magnum_cluster_api.resources.Cluster.get_object",
+        side_effect=RuntimeError("immutable field violation"),
+    )
+
+    with pytest.raises(RuntimeError, match="immutable field violation"):
+        ubuntu_driver.upgrade_cluster(context, cluster_obj, new_template, None, None)
+
+    ubuntu_driver.rust_driver.upgrade_cluster.assert_not_called()
+    assert cluster_obj.cluster_template_id == old_template.uuid
+    assert cluster_obj.labels == {"kube_tag": "v1.33.12"}
+    assert cluster_obj.obj_what_changed() == set()
+    for ng in cluster_obj.nodegroups:
+        assert ng.status == fields.ClusterStatus.CREATE_COMPLETE
+        assert ng.image_id == "old-image"
+        assert ng.labels == {"kube_tag": "v1.33.12"}
+
+
+def test_upgrade_cluster_restores_cluster_and_nodegroups_on_kube_update_failure(
+    mocker,
+    context,
+    mock_rust_driver,
+    ubuntu_driver,
+    cluster_obj,
+):
+    old_template = utils.get_test_cluster_template(
+        context,
+        network_driver="cilium",
+        image_id="old-image",
+        labels={"kube_tag": "v1.33.12"},
+    )
+    new_template = utils.get_test_cluster_template(
+        context,
+        uuid=uuidutils.generate_uuid(),
+        network_driver="cilium",
+        image_id="new-image",
+        labels={"kube_tag": "v1.34.8", "cilium_tag": "1.19"},
+    )
+    cluster_obj.cluster_template = old_template
+    cluster_obj.cluster_template_id = old_template.uuid
+    cluster_obj.labels = {"kube_tag": "v1.33.12"}
+    cluster_obj.stack_id = "kube-abcde"
+    cluster_obj.obj_reset_changes(recursive=True)
+    for ng in cluster_obj.nodegroups:
+        ng.status = fields.ClusterStatus.CREATE_COMPLETE
+        ng.image_id = "old-image"
+        ng.labels = {"kube_tag": "v1.33.12"}
+        ng.obj_reset_changes(recursive=True)
+        ng.save.reset_mock()
+
+    ubuntu_driver._kube_client = mocker.MagicMock()
+    # Dry-run succeeds, final live update_cluster fails -> ClusterCNI must roll back.
+    ubuntu_driver._kube_client.update_cluster.side_effect = [
+        None,
+        RuntimeError("apiserver 500"),
+    ]
+    ubuntu_driver.rust_driver.reset_mock(side_effect=True)
+    ubuntu_driver.rust_driver.snapshot_cluster_cni.return_value = '{"type":"cilium"}'
+    mocker.patch("magnum_cluster_api.resources.apply_cluster_from_magnum_cluster")
+    mocker.patch(
+        "magnum_cluster_api.resources.Cluster.get_object", return_value={"spec": {}}
+    )
+
+    with pytest.raises(RuntimeError, match="apiserver 500"):
+        ubuntu_driver.upgrade_cluster(context, cluster_obj, new_template, None, None)
+
+    ubuntu_driver.rust_driver.restore_cluster_cni.assert_called_once_with(
+        "kube-abcde", '{"type":"cilium"}'
+    )
+    assert cluster_obj.cluster_template_id == old_template.uuid
+    assert cluster_obj.cluster_template.uuid == old_template.uuid
+    assert cluster_obj.labels == {"kube_tag": "v1.33.12"}
+    assert cluster_obj.obj_what_changed() == set()
+    for ng in cluster_obj.nodegroups:
+        assert ng.status == fields.ClusterStatus.CREATE_COMPLETE
+        assert ng.image_id == "old-image"
+        assert ng.labels == {"kube_tag": "v1.33.12"}
+        assert ng.save.call_count == 2
+
+
+def test_upgrade_cluster_aborts_before_rust_upgrade_on_dry_run_webhook_failure(
+    mocker,
+    context,
+    mock_rust_driver,
+    ubuntu_driver,
+    cluster_obj,
+):
+    old_template = utils.get_test_cluster_template(
+        context,
+        network_driver="cilium",
+        image_id="old-image",
+        labels={"kube_tag": "v1.33.12"},
+    )
+    new_template = utils.get_test_cluster_template(
+        context,
+        uuid=uuidutils.generate_uuid(),
+        network_driver="cilium",
+        image_id="new-image",
+        labels={"kube_tag": "v1.35.5"},
+    )
+    cluster_obj.cluster_template = old_template
+    cluster_obj.cluster_template_id = old_template.uuid
+    cluster_obj.labels = {"kube_tag": "v1.33.12"}
+    cluster_obj.stack_id = "kube-abcde"
+    cluster_obj.obj_reset_changes(recursive=True)
+    for ng in cluster_obj.nodegroups:
+        ng.status = fields.ClusterStatus.CREATE_COMPLETE
+        ng.image_id = "old-image"
+        ng.labels = {"kube_tag": "v1.33.12"}
+        ng.obj_reset_changes(recursive=True)
+        ng.save.reset_mock()
+
+    ubuntu_driver._kube_client = mocker.MagicMock()
+    ubuntu_driver._kube_client.update_cluster.side_effect = RuntimeError(
+        "webhook rejected version jump"
+    )
+    ubuntu_driver.rust_driver.reset_mock(side_effect=True)
+    mocker.patch(
+        "magnum_cluster_api.resources.Cluster.get_object", return_value={"spec": {}}
+    )
+
+    with pytest.raises(RuntimeError, match="webhook rejected version jump"):
+        ubuntu_driver.upgrade_cluster(context, cluster_obj, new_template, None, None)
+
+    ubuntu_driver.rust_driver.upgrade_cluster.assert_not_called()
+    ubuntu_driver.rust_driver.restore_cluster_cni.assert_not_called()
+    assert cluster_obj.cluster_template_id == old_template.uuid
+    assert cluster_obj.obj_what_changed() == set()
+
+
+def test_upgrade_cluster_applies_cluster_class_before_dry_run_and_rolls_back_cni_on_upgrade_error(
+    mocker,
+    context,
+    mock_rust_driver,
+    ubuntu_driver,
+    cluster_obj,
+):
+    old_template = utils.get_test_cluster_template(
+        context,
+        network_driver="cilium",
+        image_id="old-image",
+        labels={"kube_tag": "v1.33.12"},
+    )
+    new_template = utils.get_test_cluster_template(
+        context,
+        uuid=uuidutils.generate_uuid(),
+        network_driver="cilium",
+        image_id="new-image",
+        labels={"kube_tag": "v1.34.8"},
+    )
+    cluster_obj.cluster_template = old_template
+    cluster_obj.cluster_template_id = old_template.uuid
+    cluster_obj.labels = {"kube_tag": "v1.33.12"}
+    cluster_obj.stack_id = "kube-abcde"
+    cluster_obj.obj_reset_changes(recursive=True)
+    for ng in cluster_obj.nodegroups:
+        ng.status = fields.ClusterStatus.CREATE_COMPLETE
+        ng.image_id = "old-image"
+        ng.labels = {"kube_tag": "v1.33.12"}
+        ng.obj_reset_changes(recursive=True)
+        ng.save.reset_mock()
+
+    call_order = []
+    ubuntu_driver._kube_client = mocker.MagicMock()
+    ubuntu_driver._kube_client.update_cluster.side_effect = (
+        lambda _ns, _name, _obj, dry_run=False: call_order.append(
+            "update_cluster(dry_run)" if dry_run else "update_cluster(live)"
+        )
+    )
+    ubuntu_driver.rust_driver.reset_mock(side_effect=True)
+    ubuntu_driver.rust_driver.preflight_cluster_cni_check.side_effect = (
+        lambda *_a, **_kw: call_order.append("preflight_cni")
+    )
+    ubuntu_driver.rust_driver.apply_cluster_class.side_effect = (
+        lambda *_a, **_kw: call_order.append("apply_cluster_class")
+    )
+    ubuntu_driver.rust_driver.snapshot_cluster_cni.side_effect = lambda *_a, **_kw: (
+        call_order.append("snapshot_cni"),
+        '{"type":"cilium"}',
+    )[1]
+    ubuntu_driver.rust_driver.upgrade_cluster.side_effect = (
+        lambda *_a, **_kw: call_order.append("rust_upgrade")
+    )
+    mocker.patch(
+        "magnum_cluster_api.resources.apply_cluster_from_magnum_cluster",
+        side_effect=lambda *_a, **_kw: call_order.append("apply_secrets"),
+    )
+    mocker.patch(
+        "magnum_cluster_api.resources.Cluster.get_object", return_value={"spec": {}}
+    )
+
+    try:
+        ubuntu_driver.upgrade_cluster(context, cluster_obj, new_template, None, None)
+        assert call_order == [
+            "preflight_cni",
+            "apply_cluster_class",
+            "update_cluster(dry_run)",
+            "apply_secrets",
+            "snapshot_cni",
+            "rust_upgrade",
+            "update_cluster(live)",
+        ]
+
+        # Ambiguous timeout during rust_driver.upgrade_cluster must still roll back CNI.
+        ubuntu_driver.rust_driver.restore_cluster_cni.reset_mock()
+        ubuntu_driver.rust_driver.upgrade_cluster.side_effect = RuntimeError(
+            "response timeout after write"
+        )
+        with pytest.raises(RuntimeError, match="response timeout after write"):
+            ubuntu_driver.upgrade_cluster(
+                context, cluster_obj, new_template, None, None
+            )
+        ubuntu_driver.rust_driver.restore_cluster_cni.assert_called_once_with(
+            "kube-abcde", '{"type":"cilium"}'
+        )
+    finally:
+        ubuntu_driver.rust_driver.reset_mock(side_effect=True)
+        ubuntu_driver.rust_driver.get_cluster_cni_status.return_value = None
+
+
+def test_reconcile_cni_node_sizing_tracks_cilium_scale_changes(
+    mocker,
+    context,
+    mock_rust_driver,
+    ubuntu_driver,
+    cluster_obj,
+    worker_node_group_obj,
+):
+    cluster_obj.cluster_template = utils.get_test_cluster_template(
+        context, network_driver="cilium"
+    )
+    ubuntu_driver.rust_driver.reset_mock()
+
+    # Scaling worker down to 0 leaves 1 master node -> is_single_node=True
+    worker_node_group_obj.node_count = 0
+    ubuntu_driver._reconcile_cni_node_sizing(
+        cluster_obj, updated_nodegroup=worker_node_group_obj
+    )
+    ubuntu_driver.rust_driver.reconcile_existing_cluster_cni.assert_called_once_with(
+        cluster_obj, is_single_node=True
+    )
+
+    # Calico clusters skip CNI node sizing reconciliation entirely
+    ubuntu_driver.rust_driver.reset_mock()
+    cluster_obj.cluster_template = utils.get_test_cluster_template(
+        context, network_driver="calico"
+    )
+    ubuntu_driver._reconcile_cni_node_sizing(
+        cluster_obj, updated_nodegroup=worker_node_group_obj
+    )
+    ubuntu_driver.rust_driver.reconcile_existing_cluster_cni.assert_not_called()
+
+
+def test_update_nodegroup_reconciles_cni_before_patch_on_scale_down_and_after_on_scale_up(
+    mocker,
+    context,
+    mock_rust_driver,
+    ubuntu_driver,
+    cluster_obj,
+    worker_node_group_obj,
+):
+    cluster_obj.cluster_template = utils.get_test_cluster_template(
+        context, network_driver="cilium"
+    )
+    worker_node_group_obj.node_count = 0
+    worker_node_group_obj.save.reset_mock()
+    cluster_obj.save.reset_mock()
+
+    call_order = []
+    worker_node_group_obj.save.side_effect = lambda: call_order.append("ng.save")
+    cluster_obj.save.side_effect = lambda: call_order.append("cluster.save")
+    ubuntu_driver.rust_driver.reset_mock(side_effect=True)
+    ubuntu_driver.rust_driver.reconcile_existing_cluster_cni.side_effect = (
+        lambda *_a, **_kw: call_order.append("reconcile_cni")
+    )
+
+    cluster_resource = mocker.MagicMock()
+    cluster_resource.get_machine_deployment_spec.return_value = {"replicas": 1}
+    mocker.patch(
+        "magnum_cluster_api.objects.Cluster.for_magnum_cluster",
+        return_value=cluster_resource,
+    )
+    mocker.patch("magnum_cluster_api.utils.validate_nodegroup")
+    mocker.patch("magnum_cluster_api.utils.ensure_worker_server_group")
+    mocker.patch(
+        "magnum_cluster_api.resources.mutate_machine_deployment",
+        return_value={"replicas": 0},
+    )
+    mocker.patch(
+        "magnum_cluster_api.utils.kube_apply_patch",
+        side_effect=lambda *_a, **_kw: call_order.append("kube_apply_patch"),
+    )
+
+    try:
+        # Scale down to 1 total node: reconcile CNI BEFORE patching CAPI Cluster
+        ubuntu_driver._update_nodegroup(context, cluster_obj, worker_node_group_obj)
+        assert call_order == [
+            "reconcile_cni",
+            "kube_apply_patch",
+            "ng.save",
+            "cluster.save",
+        ]
+        ubuntu_driver.rust_driver.reconcile_existing_cluster_cni.assert_called_once_with(
+            cluster_obj, is_single_node=True
+        )
+
+        # Scale up to 2+ nodes: patch & save BEFORE best-effort CNI reconcile
+        call_order.clear()
+        ubuntu_driver.rust_driver.reconcile_existing_cluster_cni.reset_mock()
+        worker_node_group_obj.node_count = 2
+        ubuntu_driver._update_nodegroup(context, cluster_obj, worker_node_group_obj)
+        assert call_order == [
+            "kube_apply_patch",
+            "ng.save",
+            "cluster.save",
+            "reconcile_cni",
+        ]
+        ubuntu_driver.rust_driver.reconcile_existing_cluster_cni.assert_called_once_with(
+            cluster_obj, is_single_node=False
+        )
+    finally:
+        ubuntu_driver.rust_driver.reconcile_existing_cluster_cni.side_effect = None
+        worker_node_group_obj.save.side_effect = None
+        cluster_obj.save.side_effect = None
+
+
+def test_create_and_delete_nodegroup_reconcile_cilium_node_sizing(
+    mocker,
+    context,
+    mock_rust_driver,
+    ubuntu_driver,
+    cluster_obj,
+    worker_node_group_obj,
+):
+    cluster_obj.cluster_template = utils.get_test_cluster_template(
+        context, network_driver="cilium"
+    )
+    ubuntu_driver.rust_driver.reset_mock(side_effect=True)
+
+    cluster_resource = mocker.MagicMock()
+    cluster_resource.obj = {
+        "spec": {
+            "topology": {
+                "workers": {"machineDeployments": [{"name": "default-worker"}]}
+            }
+        }
+    }
+    cluster_resource.get_machine_deployment_index.return_value = 0
+    mocker.patch(
+        "magnum_cluster_api.objects.Cluster.for_magnum_cluster",
+        return_value=cluster_resource,
+    )
+    mocker.patch("magnum_cluster_api.utils.validate_nodegroup")
+    mocker.patch("magnum_cluster_api.utils.ensure_worker_server_group")
+    mocker.patch(
+        "magnum_cluster_api.resources.mutate_machine_deployment",
+        return_value={"name": "extra-worker"},
+    )
+    mocker.patch("magnum_cluster_api.utils.kube_apply_patch")
+
+    # create_nodegroup -> multi-node (best-effort)
+    extra_ng = utils.get_test_nodegroup(
+        context, name="extra-worker", role="worker", node_count=1
+    )
+    ubuntu_driver.create_nodegroup(context, cluster_obj, extra_ng)
+    ubuntu_driver.rust_driver.reconcile_existing_cluster_cni.assert_called_once_with(
+        cluster_obj, is_single_node=False
+    )
+
+    # delete_nodegroup leaving only 1 master -> is_single_node=True
+    ubuntu_driver.rust_driver.reconcile_existing_cluster_cni.reset_mock()
+    ubuntu_driver.delete_nodegroup(context, cluster_obj, worker_node_group_obj)
+    ubuntu_driver.rust_driver.reconcile_existing_cluster_cni.assert_called_once_with(
+        cluster_obj, is_single_node=True
+    )
+
+
+def test_is_single_node_excludes_deleting_nodegroups(mocker):
+    master = mocker.Mock(node_count=1, status=fields.ClusterStatus.CREATE_COMPLETE)
+    deleting_worker = mocker.Mock(
+        node_count=2, status=fields.ClusterStatus.DELETE_IN_PROGRESS
+    )
+    active_worker = mocker.Mock(
+        node_count=1, status=fields.ClusterStatus.CREATE_COMPLETE
+    )
+    zero_worker = mocker.Mock(node_count=0, status=fields.ClusterStatus.CREATE_COMPLETE)
+
+    assert driver.BaseDriver._is_single_node([master, deleting_worker]) is True
+    assert driver.BaseDriver._is_single_node([master, zero_worker]) is True
+    assert driver.BaseDriver._is_single_node([master, active_worker]) is False
 
 
 @pytest.mark.parametrize(
@@ -390,9 +1850,9 @@ class TestDriver:
 
         assert self.cluster.status == fields.ClusterStatus.CREATE_IN_PROGRESS
         self.cluster.save.assert_called_once()
-
-        assert self.cluster.status == fields.ClusterStatus.CREATE_IN_PROGRESS
-        self.cluster.save.assert_called_once()
+        ubuntu_driver.rust_driver.create_cluster.assert_called_with(
+            self.cluster, is_single_node=False
+        )
 
     def setup_node_group_tests(self, rsps, before, after=None):
         rsps.add(

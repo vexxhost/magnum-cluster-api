@@ -1,6 +1,7 @@
 #![allow(clippy::all)]
 #![allow(dead_code)]
 pub mod clusterclasses;
+pub mod clustercnis;
 pub mod clusterresourcesets;
 pub mod clusters;
 pub mod kubeadmconfigtemplates;

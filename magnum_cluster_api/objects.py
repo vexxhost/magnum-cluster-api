@@ -264,6 +264,26 @@ class OpenStackMachine(NamespacedAPIObject):
     kind = "OpenStackMachine"
 
 
+class ClusterCNI(NamespacedAPIObject):
+    version = "cni.vexxhost.com/v1alpha1"
+    endpoint = "clustercnis"
+    kind = "ClusterCNI"
+
+    @classmethod
+    def for_magnum_cluster(
+        cls, api: pykube.HTTPClient, cluster: magnum_objects.Cluster
+    ) -> "ClusterCNI":
+        return cls.objects(api, namespace="magnum-system").get(name=cluster.stack_id)
+
+    @classmethod
+    def for_magnum_cluster_or_none(
+        cls, api: pykube.HTTPClient, cluster: magnum_objects.Cluster
+    ) -> "ClusterCNI":
+        return cls.objects(api, namespace="magnum-system").get_or_none(
+            name=cluster.stack_id
+        )
+
+
 class StorageClass(pykube.objects.APIObject):
     version = "storage.k8s.io/v1"
     endpoint = "storageclasses"

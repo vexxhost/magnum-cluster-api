@@ -1,5 +1,5 @@
 use crate::{
-    addons::{cilium, ClusterAddon},
+    addons::ClusterAddon,
     cluster_api::clusterresourcesets::{
         ClusterResourceSet, ClusterResourceSetClusterSelector, ClusterResourceSetResources,
         ClusterResourceSetResourcesKind, ClusterResourceSetSpec, ClusterResourceSetStrategy,
@@ -14,7 +14,6 @@ use kube::{
 use maplit::btreemap;
 use pyo3::{exceptions::PyRuntimeError, prelude::*};
 use serde::Deserialize;
-use std::collections::BTreeMap;
 use thiserror::Error;
 use typed_builder::TypedBuilder;
 
@@ -26,15 +25,19 @@ pub struct ClusterTemplate {
 #[derive(Clone, Default, Deserialize, FromPyObject, TypedBuilder)]
 #[pyo3(from_item_all)]
 pub struct ClusterLabels {
-    /// The tag of the Cilium container image to use for the cluster.
-    #[builder(default="v1.15.3".to_owned())]
-    #[pyo3(default="v1.15.3".to_owned())]
-    pub cilium_tag: String,
+    /// Optional Calico version pin (e.g. "3.31" or "v3.31.7").
+    /// When unset, cluster-api-addon-provider-cni automatically tracks the
+    /// newest catalog version compatible with the cluster's Kubernetes version.
+    #[builder(default)]
+    #[pyo3(default)]
+    pub calico_tag: Option<String>,
 
-    /// The IP address range to use for the Cilium IPAM pool.
-    #[builder(default="10.100.0.0/16".to_owned())]
-    #[pyo3(default="10.100.0.0/16".to_owned())]
-    pub cilium_ipv4pool: String,
+    /// Optional Cilium version pin (e.g. "1.18" or "v1.18.17").
+    /// When unset, cluster-api-addon-provider-cni automatically tracks the
+    /// newest catalog version compatible with the cluster's Kubernetes version.
+    #[builder(default)]
+    #[pyo3(default)]
+    pub cilium_tag: Option<String>,
 
     /// Enable the Cilium Hubble UI for network observability.
     /// Note: OpenStack labels are always strings, so this accepts "true"/"false".
@@ -255,7 +258,9 @@ impl From<Cluster> for ObjectMeta {
 impl Cluster {
     pub fn stack_id(&self) -> Result<String, ClusterError> {
         self.stack_id
-            .clone()
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
             .ok_or_else(|| ClusterError::MissingStackId(self.uuid.clone()))
     }
 
@@ -358,32 +363,6 @@ impl From<&Cluster> for ClusterResourceSet {
                 strategy: None,
             },
             status: None,
-        }
-    }
-}
-
-impl From<Cluster> for Secret {
-    fn from(cluster: Cluster) -> Self {
-        let mut data = BTreeMap::<String, String>::new();
-
-        let cilium = cilium::Addon::new(cluster.clone());
-        if cilium.enabled() {
-            data.insert(
-                "cilium.yaml".to_owned(),
-                cilium
-                    .manifests()
-                    .unwrap()
-                    .get("cilium.yaml")
-                    .unwrap()
-                    .to_owned(),
-            );
-        }
-
-        Secret {
-            metadata: cluster.clone().into(),
-            type_: Some("addons.cluster.x-k8s.io/resource-set".into()),
-            string_data: Some(data),
-            ..Default::default()
         }
     }
 }
@@ -697,16 +676,8 @@ mod tests {
         #[exclude("patches")]
         path: PathBuf,
     ) {
-        let mut values = Mapping::new();
+        let values = Mapping::new();
         let chart_name = path.file_name().unwrap().to_str().unwrap();
-        if chart_name == "cilium" {
-            let mut cni = Mapping::new();
-            cni.insert(
-                Value::String("chainingMode".to_string()),
-                Value::String("none".to_string()),
-            );
-            values.insert(Value::String("cni".to_string()), Value::Mapping(cni));
-        }
         let docs = helm::template(&path, chart_name, "magnum-system", &values);
         assert!(
             docs.is_ok(),
@@ -746,23 +717,31 @@ mod tests {
     }
 
     #[test]
-    fn test_secret_from_cluster() {
-        let cluster = Cluster {
-            uuid: "sample-uuid".to_string(),
-            labels: ClusterLabels::default(),
-            stack_id: "kube-abcde".to_string().into(),
-            cluster_template: ClusterTemplate {
-                network_driver: "calico".to_string(),
-            },
-            ..Default::default()
-        };
+    fn test_cluster_from_pyobject_optional_counts_and_cni_tags() {
+        use pyo3::types::PyModule;
+        use std::ffi::CString;
 
-        let secret: Secret = cluster.clone().into();
+        Python::initialize();
+        Python::attach(|py| {
+            let code = CString::new(
+                r#"
+class T:
+    network_driver = "calico"
 
-        assert_eq!(secret.metadata.name, Some(cluster.uuid.clone()));
-        assert_eq!(
-            secret.type_,
-            Some("addons.cluster.x-k8s.io/resource-set".into())
-        );
+class MinimalCluster:
+    uuid = "u-1"
+    cluster_template = T()
+    stack_id = "kube-abcde"
+    labels = {"kube_tag": "v1.34.0"}
+    status = "CREATE_COMPLETE"
+"#,
+            )
+            .unwrap();
+            let module = PyModule::from_code(py, &code, c"test.py", c"test_mod").unwrap();
+            let obj = module.getattr("MinimalCluster").unwrap().call0().unwrap();
+            let cluster: Cluster = obj.extract().expect("MinimalCluster should extract");
+            assert_eq!(cluster.labels.cilium_tag, None);
+            assert_eq!(cluster.labels.calico_tag, None);
+        });
     }
 }

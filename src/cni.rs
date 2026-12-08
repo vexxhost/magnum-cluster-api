@@ -1,0 +1,2234 @@
+//! CNI lifecycle management via `cluster-api-addon-provider-cni`.
+//!
+//! Instead of bundling static Calico manifests or a single vendored Cilium
+//! Helm chart in the legacy `ApplyOnce` `ClusterResourceSet`, Magnum declares
+//! a `ClusterCNI` (`cni.vexxhost.com/v1alpha1`) per cluster and reads back its
+//! status. The standalone controller installs, adopts, and upgrades the CNI
+//! alongside Kubernetes upgrades.
+
+use std::{collections::BTreeMap, str::FromStr};
+
+use json_patch::Patch as JsonPatch;
+use kube::{
+    api::{Api, ObjectMeta, Patch, PatchParams},
+    Client, Resource,
+};
+use maplit::btreemap;
+use pyo3::{
+    create_exception,
+    exceptions::{PyException, PyRuntimeError},
+    prelude::*,
+};
+use serde::Serialize;
+use serde_json::{json, Value};
+use strum::{AsRefStr, EnumString};
+use thiserror::Error;
+
+use crate::{
+    clients::kubernetes::ClientHelpers,
+    cluster_api::clustercnis::{ClusterCni, ClusterCniSpec},
+    magnum::{self, ClusterError},
+};
+
+/// Server-Side Apply field manager for Magnum-owned `ClusterCNI` fields.
+const FIELD_MANAGER: &str = "magnum-cluster-api";
+
+/// Supported CNI drivers managed via `cluster-api-addon-provider-cni`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, EnumString, AsRefStr)]
+#[strum(serialize_all = "lowercase")]
+pub enum CniDriver {
+    Calico,
+    Cilium,
+}
+
+impl CniDriver {
+    pub const fn tag_label(self) -> &'static str {
+        match self {
+            Self::Calico => "calico_tag",
+            Self::Cilium => "cilium_tag",
+        }
+    }
+}
+
+/// `ClusterCNI` `Ready=False` reasons that require user or operator action and
+/// will not resolve on their own (matching `hooks/hooks.go` in
+/// `cluster-api-addon-provider-cni`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, EnumString, AsRefStr)]
+pub enum TerminalReadyReason {
+    NoUpgradePath,
+    NoCompatibleVersion,
+    DowngradeRejected,
+    UnknownVersion,
+    ConflictingClusterResourceSet,
+}
+
+create_exception!(magnum_cluster_api, CniValidationError, PyException);
+
+#[derive(Debug, Error)]
+pub enum CniError {
+    #[error(transparent)]
+    Cluster(#[from] ClusterError),
+
+    #[error("unsupported CNI network driver: {0}")]
+    UnsupportedDriver(String),
+
+    #[error("invalid CNI version {0:?}: expected MAJOR.MINOR or MAJOR.MINOR.PATCH (with optional leading 'v')")]
+    InvalidVersion(String),
+
+    #[error("cannot change immutable ClusterCNI type from {existing:?} to {requested:?}")]
+    ImmutableTypeChange { existing: String, requested: String },
+
+    #[error(
+        "ClusterCNI CRD (cni.vexxhost.com/v1alpha1) is not installed on the management cluster"
+    )]
+    CrdNotInstalled,
+
+    #[error("failed to serialize or deserialize ClusterCNI snapshot: {0}")]
+    Snapshot(#[from] serde_json::Error),
+
+    #[error(transparent)]
+    Kubernetes(#[from] kube::Error),
+
+    #[error(transparent)]
+    Client(#[from] crate::clients::kubernetes::Error),
+}
+
+impl From<CniError> for PyErr {
+    fn from(err: CniError) -> Self {
+        match err {
+            CniError::UnsupportedDriver(_)
+            | CniError::InvalidVersion(_)
+            | CniError::ImmutableTypeChange { .. }
+            | CniError::CrdNotInstalled => PyErr::new::<CniValidationError, _>(err.to_string()),
+            other => PyErr::new::<PyRuntimeError, _>(other.to_string()),
+        }
+    }
+}
+
+/// Summary of a `ClusterCNI`'s observed state exposed to Python status polling
+/// and Rust health monitoring.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ClusterCNIStatusSummary {
+    pub ready: bool,
+    pub generation_current: bool,
+    pub terminal_failure: bool,
+    pub upgrade_compatible: Option<bool>,
+    pub reason: Option<String>,
+    pub message: Option<String>,
+    pub observed_version: Option<String>,
+    pub target_version: Option<String>,
+}
+
+/// Return the Magnum label key holding an optional version override for the
+/// given `network_driver`, if supported.
+pub fn tag_label_for_driver(network_driver: &str) -> Option<&'static str> {
+    CniDriver::from_str(network_driver)
+        .ok()
+        .map(CniDriver::tag_label)
+}
+
+/// Compute the updated cluster labels for a cluster upgrade.
+///
+/// Always returns a new map so callers reassign `cluster.labels` rather than
+/// mutating it in place (required for `oslo_versionedobjects` dirty tracking).
+pub fn sync_cni_labels(
+    network_driver: &str,
+    old_template_labels: &BTreeMap<String, String>,
+    new_template_labels: &BTreeMap<String, String>,
+    cluster_labels: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut updated = cluster_labels.clone();
+    let Some(tag_key) = tag_label_for_driver(network_driver) else {
+        return updated;
+    };
+
+    if let Some(raw_new_tag) = new_template_labels.get(tag_key) {
+        let new_tag = raw_new_tag.trim();
+        if new_tag.is_empty() {
+            updated.remove(tag_key);
+        } else {
+            updated.insert(tag_key.to_owned(), new_tag.to_owned());
+        }
+    } else if let Some(current_tag) = updated.get(tag_key) {
+        if old_template_labels
+            .get(tag_key)
+            .map(String::as_str)
+            .map(str::trim)
+            == Some(current_tag.trim())
+        {
+            updated.remove(tag_key);
+        }
+    }
+
+    updated
+}
+
+/// Python-callable wrapper around [`sync_cni_labels`].
+#[pyfunction(name = "sync_cni_labels")]
+pub fn py_sync_cni_labels(
+    network_driver: &str,
+    old_template_labels: BTreeMap<String, String>,
+    new_template_labels: BTreeMap<String, String>,
+    cluster_labels: BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    sync_cni_labels(
+        network_driver,
+        &old_template_labels,
+        &new_template_labels,
+        &cluster_labels,
+    )
+}
+
+/// Check that `version` matches the `ClusterCNI` CRD pattern
+/// `^v?[0-9]+\.[0-9]+(\.[0-9]+)?$`.
+fn is_valid_version(version: &str) -> bool {
+    let trimmed = version.strip_prefix('v').unwrap_or(version);
+    let parts: Vec<&str> = trimmed.split('.').collect();
+    (parts.len() == 2 || parts.len() == 3)
+        && parts
+            .iter()
+            .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
+}
+
+fn normalize_version(raw: Option<&str>) -> Result<Option<String>, CniError> {
+    let Some(value) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if !is_valid_version(value) {
+        return Err(CniError::InvalidVersion(value.to_owned()));
+    }
+    Ok(Some(value.to_owned()))
+}
+
+fn normalize_registry(raw: Option<&str>) -> Option<&str> {
+    raw.map(|s| s.trim().trim_end_matches('/'))
+        .filter(|s| !s.is_empty())
+}
+
+fn mirrored_cilium_image(prefix: &str, component: &str) -> Value {
+    json!({
+        "repository": format!("{prefix}/cilium-{component}"),
+        "useDigest": false,
+    })
+}
+
+fn cilium_provider_config(
+    cluster: &magnum::Cluster,
+    registry: Option<&str>,
+    is_single_node: bool,
+) -> BTreeMap<String, Value> {
+    // Preserve Magnum's Cilium settings so both fresh installs and adoption of
+    // legacy ClusterResourceSet installs stay consistent:
+    // - portmap chaining for hostPort support
+    // - k8s.serviceProxyName = "cilium" (cilium/cilium#9207)
+    // - sessionAffinity = true when running alongside kube-proxy (cilium/cilium#16197)
+    let mut config = json!({
+        "cni": { "chainingMode": "portmap" },
+        "k8s": { "serviceProxyName": "cilium" },
+        "sessionAffinity": true,
+    });
+
+    // Upstream Cilium defaults operator.replicas to 2 with host anti-affinity,
+    // which cannot schedule on a single-node cluster under Helm --wait.
+    if is_single_node {
+        json_patch::merge(&mut config, &json!({ "operator": { "replicas": 1 } }));
+    }
+
+    if cluster.labels.is_cilium_hubble_ui_enabled() {
+        json_patch::merge(
+            &mut config,
+            &json!({
+                "hubble": {
+                    "relay": { "enabled": true },
+                    "ui": { "enabled": true },
+                },
+            }),
+        );
+    }
+
+    // Magnum mirrors quay.io/cilium/<comp> as <prefix>/cilium-<comp> rather
+    // than <prefix>/<comp>, so mirror overrides go through providerConfig
+    // without pinning `tag` (the chart supplies the tag on each upgrade step).
+    if let Some(prefix) = registry {
+        json_patch::merge(
+            &mut config,
+            &json!({
+                "image": mirrored_cilium_image(prefix, "cilium"),
+                "operator": { "image": mirrored_cilium_image(prefix, "operator") },
+                "envoy": { "image": mirrored_cilium_image(prefix, "cilium-envoy") },
+                "certgen": { "image": mirrored_cilium_image(prefix, "certgen") },
+                "hubble": {
+                    "relay": { "image": mirrored_cilium_image(prefix, "hubble-relay") },
+                    "ui": {
+                        "backend": { "image": mirrored_cilium_image(prefix, "hubble-ui-backend") },
+                        "frontend": { "image": mirrored_cilium_image(prefix, "hubble-ui") },
+                    },
+                },
+                "clustermesh": {
+                    "apiserver": { "image": mirrored_cilium_image(prefix, "clustermesh-apiserver") },
+                },
+                "nodeinit": { "image": mirrored_cilium_image(prefix, "startup-script") },
+                "preflight": { "image": mirrored_cilium_image(prefix, "cilium") },
+            }),
+        );
+    }
+
+    serde_json::from_value(config).expect("cilium_provider_config builds a JSON object")
+}
+
+/// Build the desired `ClusterCNI` resource for a Magnum cluster.
+pub fn build_cluster_cni(
+    cluster: &magnum::Cluster,
+    is_single_node: bool,
+) -> Result<ClusterCni, CniError> {
+    let stack_id = cluster.stack_id()?;
+    let registry = normalize_registry(cluster.labels.container_infra_prefix.as_deref());
+    let driver = CniDriver::from_str(&cluster.cluster_template.network_driver).map_err(|_| {
+        CniError::UnsupportedDriver(cluster.cluster_template.network_driver.clone())
+    })?;
+
+    let (version, image_repository, provider_config) = match driver {
+        CniDriver::Cilium => (
+            normalize_version(cluster.labels.cilium_tag.as_deref())?,
+            None,
+            Some(cilium_provider_config(cluster, registry, is_single_node)),
+        ),
+        CniDriver::Calico => (
+            normalize_version(cluster.labels.calico_tag.as_deref())?,
+            registry.map(str::to_owned),
+            None,
+        ),
+    };
+
+    Ok(ClusterCni {
+        metadata: ObjectMeta {
+            name: Some(stack_id),
+            labels: Some(btreemap! {
+                "cluster-uuid".to_owned() => cluster.uuid.clone(),
+            }),
+            ..Default::default()
+        },
+        spec: ClusterCniSpec {
+            r#type: driver.as_ref().to_owned(),
+            version,
+            kube_proxy_replacement: None,
+            // Omit podCIDRs so Cilium inherits Cluster.spec.clusterNetwork.pods.cidrBlocks
+            // and Calico's tigera-operator auto-derives on new clusters while preserving
+            // existing IPPools during adoption.
+            pod_cid_rs: None,
+            image_repository,
+            chart_repository: None,
+            chart_credentials: None,
+            chart_tls_config: None,
+            provider_config,
+        },
+        status: None,
+    })
+}
+
+fn ssa_payload(
+    name: &str,
+    labels: Option<&BTreeMap<String, String>>,
+    spec: &ClusterCniSpec,
+) -> Value {
+    let mut metadata = json!({ "name": name });
+    if let Some(labels) = labels {
+        metadata["labels"] = json!(labels);
+    }
+    json!({
+        "apiVersion": ClusterCni::api_version(&()),
+        "kind": ClusterCni::kind(&()),
+        "metadata": metadata,
+        "spec": spec,
+    })
+}
+
+/// Create or update the cluster's `ClusterCNI` via Server-Side Apply so
+/// controller- and operator-owned fields (`ownerReferences`, annotations such
+/// as `cni.vexxhost.com/next-kubernetes-version`, immutable `chartRepository`,
+/// `chartCredentials`, `chartTLSConfig`, extra labels, and custom
+/// `providerConfig` keys) are preserved natively by Kubernetes.
+pub async fn apply_cluster_cni(
+    client: &Client,
+    namespace: &str,
+    cluster: &magnum::Cluster,
+    is_single_node: bool,
+) -> Result<ClusterCni, CniError> {
+    let desired = build_cluster_cni(cluster, is_single_node)?;
+    let name = desired
+        .metadata
+        .name
+        .as_deref()
+        .expect("build_cluster_cni sets metadata.name");
+    let api: Api<ClusterCni> = Api::namespaced(client.clone(), namespace);
+    let payload = ssa_payload(name, desired.metadata.labels.as_ref(), &desired.spec);
+
+    match api
+        .patch(
+            name,
+            &PatchParams::apply(FIELD_MANAGER).force(),
+            &Patch::Apply(&payload),
+        )
+        .await
+    {
+        Ok(cni) => Ok(cni),
+        Err(kube::Error::Api(ref err)) if err.code == 404 => Err(CniError::CrdNotInstalled),
+        Err(err) => Err(CniError::Kubernetes(err)),
+    }
+}
+
+/// Read-only preflight check for `create_cluster` and `upgrade_cluster`:
+/// validates the desired `ClusterCNI` spec, confirms the `ClusterCNI` CRD is
+/// reachable, and verifies any existing `ClusterCNI` has the same immutable
+/// `spec.type` before mutating Kubernetes or live workload resources.
+pub async fn preflight_cluster_cni(
+    client: &Client,
+    namespace: &str,
+    cluster: &magnum::Cluster,
+    is_single_node: bool,
+) -> Result<(), CniError> {
+    let desired = build_cluster_cni(cluster, is_single_node)?;
+    let name = desired
+        .metadata
+        .name
+        .as_deref()
+        .expect("build_cluster_cni sets metadata.name");
+    let api: Api<ClusterCni> = Api::namespaced(client.clone(), namespace);
+
+    match api.get_opt(name).await {
+        Ok(Some(remote)) if remote.spec.r#type != desired.spec.r#type => {
+            Err(CniError::ImmutableTypeChange {
+                existing: remote.spec.r#type,
+                requested: desired.spec.r#type,
+            })
+        }
+        Ok(_) => Ok(()),
+        // kube::Api::get_opt only maps JSON Status NotFound to Ok(None); a
+        // plain-text HTTP 404 means the ClusterCNI CRD itself is not installed.
+        Err(kube::Error::Api(ref err)) if err.code == 404 => Err(CniError::CrdNotInstalled),
+        Err(err) => Err(CniError::Kubernetes(err)),
+    }
+}
+
+/// Snapshot the Magnum-managed `ClusterCNI` spec fields as JSON (or `None` if
+/// absent) so `upgrade_cluster` can roll back a `ClusterCNI` write via
+/// Server-Side Apply if a subsequent step fails.
+pub async fn snapshot_cluster_cni(
+    client: &Client,
+    namespace: &str,
+    cluster_name: &str,
+) -> Result<Option<String>, CniError> {
+    let api: Api<ClusterCni> = Api::namespaced(client.clone(), namespace);
+    let Some(remote) = get_cluster_cni_opt(&api, cluster_name).await? else {
+        return Ok(None);
+    };
+    let managed = ClusterCniSpec {
+        r#type: remote.spec.r#type,
+        version: remote.spec.version,
+        image_repository: remote.spec.image_repository,
+        provider_config: remote.spec.provider_config,
+        ..Default::default()
+    };
+    Ok(Some(serde_json::to_string(&managed)?))
+}
+
+/// Restore a `ClusterCNI` to a previously captured spec snapshot via
+/// Server-Side Apply, or delete it if `snapshot_spec_json` is `None` (meaning
+/// it did not exist before the failed upgrade).
+pub async fn restore_cluster_cni(
+    client: &Client,
+    namespace: &str,
+    cluster_name: &str,
+    snapshot_spec_json: Option<&str>,
+) -> Result<(), CniError> {
+    let api: Api<ClusterCni> = Api::namespaced(client.clone(), namespace);
+    let Some(spec_json) = snapshot_spec_json else {
+        client.delete_resource(api, cluster_name).await?;
+        return Ok(());
+    };
+    let previous_spec: ClusterCniSpec = serde_json::from_str(spec_json)?;
+    let payload = ssa_payload(cluster_name, None, &previous_spec);
+    api.patch(
+        cluster_name,
+        &PatchParams::apply(FIELD_MANAGER).force(),
+        &Patch::Apply(&payload),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Build an RFC 6902 JSON Patch updating only `spec.providerConfig.operator.replicas`
+/// for Cilium single-node sizing, returning `None` when no change is needed.
+fn cilium_operator_replicas_patch(cni: &ClusterCni, is_single_node: bool) -> Option<JsonPatch> {
+    let cfg = cni.spec.provider_config.as_ref();
+    let op = cfg
+        .and_then(|m| m.get("operator"))
+        .and_then(Value::as_object);
+
+    let ops = if is_single_node {
+        if op.and_then(|m| m.get("replicas")) == Some(&json!(1)) {
+            return None;
+        }
+        match (cfg, op) {
+            (None, _) => vec![json!({
+                "op": "add",
+                "path": "/spec/providerConfig",
+                "value": { "operator": { "replicas": 1 } },
+            })],
+            (Some(_), None) => vec![json!({
+                "op": "add",
+                "path": "/spec/providerConfig/operator",
+                "value": { "replicas": 1 },
+            })],
+            (Some(_), Some(_)) => vec![json!({
+                "op": "add",
+                "path": "/spec/providerConfig/operator/replicas",
+                "value": 1,
+            })],
+        }
+    } else {
+        // Only clear Magnum's own single-node override (`replicas: 1`),
+        // leaving any operator-customized replica count untouched.
+        let op = op?;
+        if op.get("replicas") != Some(&json!(1)) {
+            return None;
+        }
+        let remove_path = if op.len() == 1 {
+            if cfg.map(BTreeMap::len) == Some(1) {
+                "/spec/providerConfig"
+            } else {
+                "/spec/providerConfig/operator"
+            }
+        } else {
+            "/spec/providerConfig/operator/replicas"
+        };
+        vec![
+            json!({ "op": "test", "path": "/spec/providerConfig/operator/replicas", "value": 1 }),
+            json!({ "op": "remove", "path": remove_path }),
+        ]
+    };
+
+    Some(serde_json::from_value(Value::Array(ops)).expect("valid JSON patch operations"))
+}
+
+/// Patch only `spec.providerConfig.operator.replicas` on an existing Cilium
+/// `ClusterCNI` via RFC 6902 JSON Patch without creating one if absent and
+/// without overwriting any other `providerConfig` keys. No-op for non-Cilium
+/// clusters and legacy clusters without a `ClusterCNI`.
+pub async fn reconcile_existing_cluster_cni(
+    client: &Client,
+    namespace: &str,
+    cluster: &magnum::Cluster,
+    is_single_node: bool,
+) -> Result<Option<ClusterCni>, CniError> {
+    if CniDriver::from_str(&cluster.cluster_template.network_driver) != Ok(CniDriver::Cilium) {
+        return Ok(None);
+    }
+    let stack_id = cluster.stack_id()?;
+    let api: Api<ClusterCni> = Api::namespaced(client.clone(), namespace);
+    let Some(remote) = get_cluster_cni_opt(&api, &stack_id).await? else {
+        return Ok(None);
+    };
+    if remote.spec.r#type != CniDriver::Cilium.as_ref() {
+        return Ok(None);
+    }
+    let Some(patch) = cilium_operator_replicas_patch(&remote, is_single_node) else {
+        return Ok(Some(remote));
+    };
+    Ok(Some(
+        api.patch(
+            &stack_id,
+            &PatchParams::default(),
+            &Patch::Json::<()>(patch),
+        )
+        .await?,
+    ))
+}
+
+/// Delete the cluster's `ClusterCNI` if present.
+pub async fn delete_cluster_cni(
+    client: &Client,
+    namespace: &str,
+    cluster: &magnum::Cluster,
+) -> Result<(), CniError> {
+    let stack_id = cluster.stack_id()?;
+    let api: Api<ClusterCni> = Api::namespaced(client.clone(), namespace);
+    client.delete_resource(api, &stack_id).await?;
+    Ok(())
+}
+
+/// Evaluate a `ClusterCNI` object into a status summary for Magnum.
+pub fn evaluate_status(cni: &ClusterCni) -> ClusterCNIStatusSummary {
+    let status = cni.status.as_ref();
+    let observed_version = status.and_then(|s| s.observed_version.clone());
+    let target_version = status.and_then(|s| s.target_version.clone());
+    let observed_generation = status.and_then(|s| s.observed_generation);
+
+    let generation_current = match cni.metadata.generation {
+        Some(gen) => observed_generation == Some(gen),
+        None => true,
+    };
+
+    // Match cluster-api-addon-provider-cni's hooks: setting
+    // cni.vexxhost.com/next-kubernetes-version does not bump generation, so
+    // wait until the controller records status.observedNextKubernetesVersion.
+    let announced_next = cni
+        .metadata
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get("cni.vexxhost.com/next-kubernetes-version"))
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let observed_next = status
+        .and_then(|s| s.observed_next_kubernetes_version.as_deref())
+        .map(str::trim);
+    let next_version_current = match announced_next {
+        Some(announced) => observed_next == Some(announced),
+        None => true,
+    };
+    let status_current = generation_current && next_version_current;
+
+    let conditions = status.and_then(|s| s.conditions.as_deref()).unwrap_or(&[]);
+    let ready_cond = conditions.iter().find(|c| c.type_ == "Ready");
+    let compat_cond = conditions.iter().find(|c| c.type_ == "UpgradeCompatible");
+
+    // Gate UpgradeCompatible on status_current so a stale Incompatible
+    // condition from a previous generation or unacknowledged annotation cannot
+    // trip before the controller reconciles.
+    let upgrade_compatible = if status_current {
+        compat_cond.and_then(|c| match c.status.as_str() {
+            "True" => Some(true),
+            "False" => Some(false),
+            _ => None,
+        })
+    } else {
+        None
+    };
+
+    let versions_converged = observed_version.as_deref().is_some_and(|v| !v.is_empty())
+        && observed_version == target_version;
+
+    let ready =
+        status_current && ready_cond.is_some_and(|c| c.status == "True") && versions_converged;
+
+    let terminal_failure = generation_current
+        && ready_cond.is_some_and(|c| {
+            c.status == "False" && TerminalReadyReason::from_str(&c.reason).is_ok()
+        });
+
+    let cond_matches_current_gen = ready_cond.is_some_and(|c| {
+        cni.metadata.generation.is_some() && c.observed_generation == cni.metadata.generation
+    });
+
+    let (reason, message) = if !status_current {
+        // Surface Ready=False errors when the condition reflects the current
+        // generation:
+        // - generation_current == true (controller already evaluated this spec
+        //   and returned early on a terminal or transient error before
+        //   recording status.observedNextKubernetesVersion), OR
+        // - cond.observedGeneration == gen or observedGeneration == 0 (transient
+        //   CRD/chart/Helm apply error before status.observedGeneration advances).
+        let show_ready_error =
+            generation_current || cond_matches_current_gen || observed_generation.unwrap_or(0) == 0;
+        if show_ready_error {
+            if let Some(cond) = ready_cond.filter(|c| c.status != "True") {
+                (
+                    Some(cond.reason.clone()),
+                    Some(format_condition("ClusterCNI", &cond.reason, &cond.message)),
+                )
+            } else {
+                (
+                    Some("Pending".to_owned()),
+                    Some("ClusterCNI Pending: waiting for CNI controller to reconcile".to_owned()),
+                )
+            }
+        } else {
+            (
+                Some("Pending".to_owned()),
+                Some("ClusterCNI Pending: waiting for CNI controller to reconcile".to_owned()),
+            )
+        }
+    } else if let Some(cond) = ready_cond {
+        let msg = if cond.status != "True" {
+            Some(format_condition("ClusterCNI", &cond.reason, &cond.message))
+        } else if !versions_converged {
+            Some(format!(
+                "ClusterCNI Upgrading: running {}, target {}",
+                observed_version.as_deref().unwrap_or("none"),
+                target_version.as_deref().unwrap_or("unknown"),
+            ))
+        } else {
+            compat_cond
+                .filter(|c| c.status == "False")
+                .map(|compat| format_condition("ClusterCNI", &compat.reason, &compat.message))
+        };
+        (Some(cond.reason.clone()), msg)
+    } else {
+        (
+            Some("Pending".to_owned()),
+            Some("ClusterCNI Pending: waiting for CNI status".to_owned()),
+        )
+    };
+
+    ClusterCNIStatusSummary {
+        ready,
+        generation_current,
+        terminal_failure,
+        upgrade_compatible,
+        reason,
+        message,
+        observed_version,
+        target_version,
+    }
+}
+
+fn format_condition(prefix: &str, reason: &str, message: &str) -> String {
+    if message.is_empty() {
+        format!("{prefix} {reason}")
+    } else {
+        format!("{prefix} {reason}: {message}")
+    }
+}
+
+/// Fetch a `ClusterCNI` by name, returning `Ok(None)` for any HTTP 404 —
+/// including both a missing object (`reason: "NotFound"`) and a missing CRD
+/// (where `kube-apiserver` returns a plain-text `404 page not found` body that
+/// `kube::Api::get_opt` does not classify as `NotFound`).
+pub async fn get_cluster_cni_opt(
+    api: &Api<ClusterCni>,
+    cluster_name: &str,
+) -> Result<Option<ClusterCni>, kube::Error> {
+    match api.get(cluster_name).await {
+        Ok(cni) => Ok(Some(cni)),
+        Err(kube::Error::Api(ref err)) if err.code == 404 => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// Fetch and evaluate the `ClusterCNI` status for `cluster_name`, returning
+/// `Ok(None)` when no `ClusterCNI` exists (or the CRD is not installed).
+pub async fn get_cluster_cni_status(
+    client: &Client,
+    namespace: &str,
+    cluster_name: &str,
+) -> Result<Option<ClusterCNIStatusSummary>, CniError> {
+    let api: Api<ClusterCni> = Api::namespaced(client.clone(), namespace);
+    let Some(cni) = get_cluster_cni_opt(&api, cluster_name).await? else {
+        return Ok(None);
+    };
+    Ok(Some(evaluate_status(&cni)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cluster_api::clustercnis::ClusterCniStatus;
+    use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, Time};
+    use pretty_assertions::assert_eq;
+    use rstest::rstest;
+
+    fn sample_cluster(driver: &str, labels: magnum::ClusterLabels) -> magnum::Cluster {
+        magnum::Cluster {
+            uuid: "cluster-uuid-123".to_owned(),
+            stack_id: Some("kube-abcde".to_owned()),
+            cluster_template: magnum::ClusterTemplate {
+                network_driver: driver.to_owned(),
+            },
+            labels,
+            ..Default::default()
+        }
+    }
+
+    fn condition(type_: &str, status: &str, reason: &str, message: &str) -> Condition {
+        Condition {
+            type_: type_.to_owned(),
+            status: status.to_owned(),
+            reason: reason.to_owned(),
+            message: message.to_owned(),
+            last_transition_time: Time(k8s_openapi::jiff::Timestamp::now()),
+            observed_generation: None,
+        }
+    }
+
+    #[test]
+    fn sync_cni_labels_new_template_pin() {
+        let updated = sync_cni_labels(
+            "cilium",
+            &btreemap! {},
+            &btreemap! { "cilium_tag".to_owned() => "1.19".to_owned() },
+            &btreemap! { "kube_tag".to_owned() => "v1.33.12".to_owned() },
+        );
+        assert_eq!(
+            updated,
+            btreemap! {
+                "kube_tag".to_owned() => "v1.33.12".to_owned(),
+                "cilium_tag".to_owned() => "1.19".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn sync_cni_labels_drops_template_inherited_pin() {
+        let updated = sync_cni_labels(
+            "cilium",
+            &btreemap! { "cilium_tag".to_owned() => "v1.15.3".to_owned() },
+            &btreemap! {},
+            &btreemap! {
+                "kube_tag".to_owned() => "v1.33.12".to_owned(),
+                "cilium_tag".to_owned() => "v1.15.3".to_owned(),
+            },
+        );
+        assert_eq!(
+            updated,
+            btreemap! { "kube_tag".to_owned() => "v1.33.12".to_owned() }
+        );
+    }
+
+    #[test]
+    fn sync_cni_labels_preserves_explicit_cluster_pin() {
+        let updated = sync_cni_labels(
+            "cilium",
+            &btreemap! {},
+            &btreemap! {},
+            &btreemap! {
+                "kube_tag".to_owned() => "v1.33.12".to_owned(),
+                "cilium_tag".to_owned() => "1.18.17".to_owned(),
+            },
+        );
+        assert_eq!(
+            updated,
+            btreemap! {
+                "kube_tag".to_owned() => "v1.33.12".to_owned(),
+                "cilium_tag".to_owned() => "1.18.17".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn sync_cni_labels_drops_template_inherited_pin_ignoring_whitespace() {
+        let updated = sync_cni_labels(
+            "cilium",
+            &btreemap! { "cilium_tag".to_owned() => " 1.18 ".to_owned() },
+            &btreemap! {},
+            &btreemap! {
+                "kube_tag".to_owned() => "v1.33.12".to_owned(),
+                "cilium_tag".to_owned() => "1.18".to_owned(),
+            },
+        );
+        assert_eq!(
+            updated,
+            btreemap! { "kube_tag".to_owned() => "v1.33.12".to_owned() }
+        );
+    }
+
+    #[test]
+    fn sync_cni_labels_blank_template_value_unpins() {
+        let updated = sync_cni_labels(
+            "calico",
+            &btreemap! {},
+            &btreemap! { "calico_tag".to_owned() => "  ".to_owned() },
+            &btreemap! {
+                "kube_tag".to_owned() => "v1.33.12".to_owned(),
+                "calico_tag".to_owned() => "v3.31.7".to_owned(),
+            },
+        );
+        assert_eq!(
+            updated,
+            btreemap! { "kube_tag".to_owned() => "v1.33.12".to_owned() }
+        );
+    }
+
+    #[test]
+    fn build_cilium_defaults() {
+        let cluster = sample_cluster("cilium", magnum::ClusterLabels::builder().build());
+        let cni = build_cluster_cni(&cluster, false).expect("valid cilium ClusterCNI");
+
+        assert_eq!(cni.metadata.name.as_deref(), Some("kube-abcde"));
+        assert_eq!(
+            cni.metadata.labels,
+            Some(btreemap! { "cluster-uuid".to_owned() => "cluster-uuid-123".to_owned() })
+        );
+        assert_eq!(cni.spec.r#type, "cilium");
+        assert_eq!(cni.spec.version, None);
+        assert_eq!(cni.spec.image_repository, None);
+        assert_eq!(cni.spec.pod_cid_rs, None);
+        assert_eq!(cni.spec.kube_proxy_replacement, None);
+        assert_eq!(
+            serde_json::to_value(&cni.spec.provider_config).unwrap(),
+            json!({
+                "cni": { "chainingMode": "portmap" },
+                "k8s": { "serviceProxyName": "cilium" },
+                "sessionAffinity": true,
+            })
+        );
+    }
+
+    #[test]
+    fn build_cilium_with_version_hubble_and_single_node() {
+        let cluster = sample_cluster(
+            "cilium",
+            magnum::ClusterLabels::builder()
+                .cilium_tag(Some("1.18".to_owned()))
+                .cilium_hubble_ui_enabled("true".to_owned())
+                .build(),
+        );
+
+        let cni = build_cluster_cni(&cluster, true).expect("valid cilium ClusterCNI");
+
+        assert_eq!(cni.spec.version.as_deref(), Some("1.18"));
+        assert_eq!(
+            serde_json::to_value(&cni.spec.provider_config).unwrap(),
+            json!({
+                "cni": { "chainingMode": "portmap" },
+                "k8s": { "serviceProxyName": "cilium" },
+                "sessionAffinity": true,
+                "operator": { "replicas": 1 },
+                "hubble": {
+                    "relay": { "enabled": true },
+                    "ui": { "enabled": true },
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn build_cilium_multi_node_omits_operator_replicas() {
+        let cluster = sample_cluster("cilium", magnum::ClusterLabels::builder().build());
+
+        let cni = build_cluster_cni(&cluster, false).expect("valid cilium ClusterCNI");
+        let cfg = cni.spec.provider_config.unwrap();
+        assert!(!cfg.contains_key("operator"));
+    }
+
+    #[test]
+    fn build_cilium_with_mirrored_registry_and_hubble_and_single_node() {
+        let cluster = sample_cluster(
+            "cilium",
+            magnum::ClusterLabels::builder()
+                .container_infra_prefix(Some("registry.example.com/mirror/".to_owned()))
+                .cilium_hubble_ui_enabled("true".to_owned())
+                .build(),
+        );
+
+        let cni = build_cluster_cni(&cluster, true).expect("valid mirrored cilium ClusterCNI");
+
+        assert_eq!(cni.spec.image_repository, None);
+        assert_eq!(
+            serde_json::to_value(&cni.spec.provider_config).unwrap(),
+            json!({
+                "cni": { "chainingMode": "portmap" },
+                "k8s": { "serviceProxyName": "cilium" },
+                "sessionAffinity": true,
+                "image": {
+                    "repository": "registry.example.com/mirror/cilium-cilium",
+                    "useDigest": false,
+                },
+                "operator": {
+                    "replicas": 1,
+                    "image": {
+                        "repository": "registry.example.com/mirror/cilium-operator",
+                        "useDigest": false,
+                    },
+                },
+                "envoy": {
+                    "image": {
+                        "repository": "registry.example.com/mirror/cilium-cilium-envoy",
+                        "useDigest": false,
+                    },
+                },
+                "certgen": {
+                    "image": {
+                        "repository": "registry.example.com/mirror/cilium-certgen",
+                        "useDigest": false,
+                    },
+                },
+                "hubble": {
+                    "relay": {
+                        "enabled": true,
+                        "image": {
+                            "repository": "registry.example.com/mirror/cilium-hubble-relay",
+                            "useDigest": false,
+                        },
+                    },
+                    "ui": {
+                        "enabled": true,
+                        "backend": {
+                            "image": {
+                                "repository": "registry.example.com/mirror/cilium-hubble-ui-backend",
+                                "useDigest": false,
+                            },
+                        },
+                        "frontend": {
+                            "image": {
+                                "repository": "registry.example.com/mirror/cilium-hubble-ui",
+                                "useDigest": false,
+                            },
+                        },
+                    },
+                },
+                "clustermesh": {
+                    "apiserver": {
+                        "image": {
+                            "repository": "registry.example.com/mirror/cilium-clustermesh-apiserver",
+                            "useDigest": false,
+                        },
+                    },
+                },
+                "nodeinit": {
+                    "image": {
+                        "repository": "registry.example.com/mirror/cilium-startup-script",
+                        "useDigest": false,
+                    },
+                },
+                "preflight": {
+                    "image": {
+                        "repository": "registry.example.com/mirror/cilium-cilium",
+                        "useDigest": false,
+                    },
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn build_calico_defaults() {
+        let cluster = sample_cluster("calico", magnum::ClusterLabels::builder().build());
+        let cni = build_cluster_cni(&cluster, false).expect("valid calico ClusterCNI");
+
+        assert_eq!(cni.spec.r#type, "calico");
+        assert_eq!(cni.spec.version, None);
+        assert_eq!(cni.spec.image_repository, None);
+        assert_eq!(cni.spec.pod_cid_rs, None);
+        assert_eq!(cni.spec.provider_config, None);
+    }
+
+    #[test]
+    fn build_calico_with_version_and_mirror() {
+        let cluster = sample_cluster(
+            "calico",
+            magnum::ClusterLabels::builder()
+                .calico_tag(Some("v3.31.7".to_owned()))
+                .container_infra_prefix(Some("registry.example.com/mirror/".to_owned()))
+                .build(),
+        );
+        let cni = build_cluster_cni(&cluster, false).expect("valid calico ClusterCNI");
+
+        assert_eq!(cni.spec.r#type, "calico");
+        assert_eq!(cni.spec.version.as_deref(), Some("v3.31.7"));
+        assert_eq!(
+            cni.spec.image_repository.as_deref(),
+            Some("registry.example.com/mirror")
+        );
+        assert_eq!(cni.spec.provider_config, None);
+    }
+
+    #[test]
+    fn build_treats_blank_version_and_registry_as_unset() {
+        let cluster = sample_cluster(
+            "calico",
+            magnum::ClusterLabels::builder()
+                .calico_tag(Some("   ".to_owned()))
+                .container_infra_prefix(Some("  ".to_owned()))
+                .build(),
+        );
+        let cni = build_cluster_cni(&cluster, false).expect("blank values normalize to None");
+        assert_eq!(cni.spec.version, None);
+        assert_eq!(cni.spec.image_repository, None);
+    }
+
+    #[test]
+    fn build_rejects_unsupported_driver() {
+        let cluster = sample_cluster("flannel", magnum::ClusterLabels::builder().build());
+        let err = build_cluster_cni(&cluster, false).unwrap_err();
+        assert!(matches!(err, CniError::UnsupportedDriver(d) if d == "flannel"));
+    }
+
+    #[rstest]
+    #[case("latest")]
+    #[case("1")]
+    #[case("1.2.3.4")]
+    #[case("v1.18.0-rc1")]
+    #[case("vv1.18")]
+    #[case("1..18")]
+    fn build_rejects_invalid_version(#[case] bad_version: &str) {
+        let cluster = sample_cluster(
+            "cilium",
+            magnum::ClusterLabels::builder()
+                .cilium_tag(Some(bad_version.to_owned()))
+                .build(),
+        );
+        let err = build_cluster_cni(&cluster, false).unwrap_err();
+        assert!(matches!(err, CniError::InvalidVersion(v) if v == bad_version));
+    }
+
+    #[test]
+    fn evaluate_status_pending_when_no_status() {
+        let cni = ClusterCni {
+            metadata: ObjectMeta {
+                generation: Some(1),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let summary = evaluate_status(&cni);
+        assert!(!summary.ready);
+        assert!(!summary.terminal_failure);
+        assert_eq!(summary.upgrade_compatible, None);
+        assert_eq!(
+            summary.message.as_deref(),
+            Some("ClusterCNI Pending: waiting for CNI controller to reconcile")
+        );
+    }
+
+    #[test]
+    fn evaluate_status_surfaces_initial_reconcile_error_when_observed_generation_zero() {
+        let cni = ClusterCni {
+            metadata: ObjectMeta {
+                generation: Some(1),
+                ..Default::default()
+            },
+            status: Some(ClusterCniStatus {
+                observed_generation: None,
+                conditions: Some(vec![condition(
+                    "Ready",
+                    "False",
+                    "Installing",
+                    "installing the CRDs for calico v3.32.4: chart repo unreachable",
+                )]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let summary = evaluate_status(&cni);
+        assert!(!summary.ready);
+        assert!(!summary.terminal_failure);
+        assert_eq!(
+            summary.message.as_deref(),
+            Some(
+                "ClusterCNI Installing: installing the CRDs for calico v3.32.4: chart repo unreachable"
+            )
+        );
+    }
+
+    #[test]
+    fn evaluate_status_ignores_stale_generation_and_stale_incompatibility() {
+        let cni = ClusterCni {
+            metadata: ObjectMeta {
+                generation: Some(2),
+                ..Default::default()
+            },
+            status: Some(ClusterCniStatus {
+                observed_generation: Some(1),
+                observed_version: Some("1.17.18".to_owned()),
+                target_version: Some("1.17.18".to_owned()),
+                conditions: Some(vec![
+                    condition("Ready", "True", "Ready", "cilium 1.17.18 is running"),
+                    condition(
+                        "UpgradeCompatible",
+                        "False",
+                        "Incompatible",
+                        "cilium 1.17.18 does not support Kubernetes 1.34.0",
+                    ),
+                ]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let summary = evaluate_status(&cni);
+        assert!(!summary.ready);
+        assert!(!summary.terminal_failure);
+        assert_eq!(summary.upgrade_compatible, None);
+        assert_eq!(summary.reason.as_deref(), Some("Pending"));
+    }
+
+    #[test]
+    fn evaluate_status_surfaces_upgrade_reconcile_error_when_condition_matches_generation() {
+        let mut cond = condition(
+            "Ready",
+            "False",
+            "Upgrading",
+            "applying the CRDs for cilium 1.19.11: chart fetch timeout",
+        );
+        cond.observed_generation = Some(2);
+        let cni = ClusterCni {
+            metadata: ObjectMeta {
+                generation: Some(2),
+                ..Default::default()
+            },
+            status: Some(ClusterCniStatus {
+                observed_generation: Some(1),
+                observed_version: Some("1.18.17".to_owned()),
+                target_version: Some("1.19.11".to_owned()),
+                conditions: Some(vec![cond]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let summary = evaluate_status(&cni);
+        assert!(!summary.ready);
+        assert!(!summary.terminal_failure);
+        assert_eq!(summary.reason.as_deref(), Some("Upgrading"));
+        assert_eq!(
+            summary.message.as_deref(),
+            Some("ClusterCNI Upgrading: applying the CRDs for cilium 1.19.11: chart fetch timeout")
+        );
+    }
+
+    #[test]
+    fn evaluate_status_ignores_stale_terminal_failure() {
+        let cni = ClusterCni {
+            metadata: ObjectMeta {
+                generation: Some(2),
+                ..Default::default()
+            },
+            status: Some(ClusterCniStatus {
+                observed_generation: Some(1),
+                conditions: Some(vec![condition(
+                    "Ready",
+                    "False",
+                    "DowngradeRejected",
+                    "1.15.3 is older than 1.17.18",
+                )]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let summary = evaluate_status(&cni);
+        assert!(!summary.ready);
+        assert!(!summary.terminal_failure);
+    }
+
+    #[test]
+    fn evaluate_status_requires_non_empty_observed_version() {
+        let cni = ClusterCni {
+            metadata: ObjectMeta {
+                generation: Some(1),
+                ..Default::default()
+            },
+            status: Some(ClusterCniStatus {
+                observed_generation: Some(1),
+                observed_version: None,
+                target_version: None,
+                conditions: Some(vec![condition("Ready", "True", "Ready", "")]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let summary = evaluate_status(&cni);
+        assert!(!summary.ready);
+    }
+
+    #[test]
+    fn evaluate_status_surfaces_terminal_error_with_unacked_next_kubernetes_version() {
+        let cni = ClusterCni {
+            metadata: ObjectMeta {
+                generation: Some(1),
+                annotations: Some(btreemap! {
+                    "cni.vexxhost.com/next-kubernetes-version".to_owned() => "v1.34.8".to_owned(),
+                }),
+                ..Default::default()
+            },
+            status: Some(ClusterCniStatus {
+                observed_generation: Some(1),
+                observed_next_kubernetes_version: None,
+                conditions: Some(vec![condition(
+                    "Ready",
+                    "False",
+                    "NoUpgradePath",
+                    "no path from 1.15.3 to 1.19.11",
+                )]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let summary = evaluate_status(&cni);
+        assert!(!summary.ready);
+        assert!(summary.terminal_failure);
+        assert_eq!(summary.reason.as_deref(), Some("NoUpgradePath"));
+        assert_eq!(
+            summary.message.as_deref(),
+            Some("ClusterCNI NoUpgradePath: no path from 1.15.3 to 1.19.11")
+        );
+    }
+
+    #[rstest]
+    #[case("Installing")]
+    #[case("Adopting")]
+    #[case("Upgrading")]
+    #[case("WaitingForControlPlane")]
+    fn evaluate_status_in_progress_reasons_are_non_terminal(#[case] reason: &str) {
+        let cni = ClusterCni {
+            metadata: ObjectMeta {
+                generation: Some(1),
+                ..Default::default()
+            },
+            status: Some(ClusterCniStatus {
+                observed_generation: Some(1),
+                observed_version: Some("1.16.19".to_owned()),
+                target_version: Some("1.18.17".to_owned()),
+                conditions: Some(vec![condition("Ready", "False", reason, "working")]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let summary = evaluate_status(&cni);
+        assert!(!summary.ready);
+        assert!(!summary.terminal_failure);
+        assert_eq!(
+            summary.message.as_deref(),
+            Some(format!("ClusterCNI {reason}: working").as_str())
+        );
+    }
+
+    #[rstest]
+    #[case("NoUpgradePath")]
+    #[case("NoCompatibleVersion")]
+    #[case("DowngradeRejected")]
+    #[case("UnknownVersion")]
+    #[case("ConflictingClusterResourceSet")]
+    fn evaluate_status_terminal_reasons(#[case] reason: &str) {
+        let cni = ClusterCni {
+            metadata: ObjectMeta {
+                generation: Some(1),
+                ..Default::default()
+            },
+            status: Some(ClusterCniStatus {
+                observed_generation: Some(1),
+                conditions: Some(vec![condition("Ready", "False", reason, "blocked")]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let summary = evaluate_status(&cni);
+        assert!(!summary.ready);
+        assert!(summary.terminal_failure);
+        assert_eq!(
+            summary.message.as_deref(),
+            Some(format!("ClusterCNI {reason}: blocked").as_str())
+        );
+    }
+
+    #[test]
+    fn evaluate_status_ready_and_compatible() {
+        let cni = ClusterCni {
+            metadata: ObjectMeta {
+                generation: Some(3),
+                ..Default::default()
+            },
+            status: Some(ClusterCniStatus {
+                observed_generation: Some(3),
+                observed_version: Some("1.19.11".to_owned()),
+                target_version: Some("1.19.11".to_owned()),
+                conditions: Some(vec![
+                    condition("Ready", "True", "Ready", "cilium 1.19.11 is running"),
+                    condition(
+                        "UpgradeCompatible",
+                        "True",
+                        "Compatible",
+                        "cilium 1.19.11 supports the cluster's Kubernetes versions",
+                    ),
+                ]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let summary = evaluate_status(&cni);
+        assert!(summary.ready);
+        assert!(!summary.terminal_failure);
+        assert_eq!(summary.upgrade_compatible, Some(true));
+        assert_eq!(summary.message, None);
+    }
+
+    #[test]
+    fn evaluate_status_ready_but_incompatible_surfaces_message() {
+        let cni = ClusterCni {
+            metadata: ObjectMeta {
+                generation: Some(1),
+                ..Default::default()
+            },
+            status: Some(ClusterCniStatus {
+                observed_generation: Some(1),
+                observed_version: Some("1.15.3".to_owned()),
+                target_version: Some("1.15.3".to_owned()),
+                conditions: Some(vec![
+                    condition("Ready", "True", "Ready", "cilium 1.15.3 is running"),
+                    condition(
+                        "UpgradeCompatible",
+                        "False",
+                        "Incompatible",
+                        "cilium 1.15.3 does not support Kubernetes 1.33.0",
+                    ),
+                ]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let summary = evaluate_status(&cni);
+        assert!(summary.ready);
+        assert!(!summary.terminal_failure);
+        assert_eq!(summary.upgrade_compatible, Some(false));
+        assert_eq!(
+            summary.message.as_deref(),
+            Some("ClusterCNI Incompatible: cilium 1.15.3 does not support Kubernetes 1.33.0")
+        );
+    }
+
+    #[test]
+    fn evaluate_status_waits_for_announced_next_kubernetes_version() {
+        let cni = ClusterCni {
+            metadata: ObjectMeta {
+                generation: Some(1),
+                annotations: Some(btreemap! {
+                    "cni.vexxhost.com/next-kubernetes-version".to_owned() => "v1.34.8".to_owned(),
+                }),
+                ..Default::default()
+            },
+            status: Some(ClusterCniStatus {
+                observed_generation: Some(1),
+                observed_version: Some("1.18.17".to_owned()),
+                target_version: Some("1.18.17".to_owned()),
+                observed_next_kubernetes_version: None,
+                conditions: Some(vec![
+                    condition("Ready", "True", "Ready", "cilium 1.18.17 is running"),
+                    condition("UpgradeCompatible", "True", "Compatible", ""),
+                ]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let summary = evaluate_status(&cni);
+        assert!(!summary.ready);
+        assert!(!summary.terminal_failure);
+        assert_eq!(summary.upgrade_compatible, None);
+        assert_eq!(summary.reason.as_deref(), Some("Pending"));
+    }
+
+    mod api {
+        use super::*;
+        use http::{Method, Request, Response, StatusCode};
+        use kube::client::Body;
+        use pretty_assertions::assert_eq;
+        use tower_test::mock::SendResponse;
+
+        const PATH: &str = "/apis/cni.vexxhost.com/v1alpha1/namespaces/magnum-system/clustercnis";
+
+        fn respond_json(send: SendResponse<Response<Body>>, status: StatusCode, body: &Value) {
+            send.send_response(
+                Response::builder()
+                    .status(status)
+                    .body(Body::from(serde_json::to_vec(body).unwrap()))
+                    .unwrap(),
+            );
+        }
+
+        fn status_err(code: u16, reason: &str) -> Value {
+            json!({
+                "kind": "Status",
+                "apiVersion": "v1",
+                "status": "Failure",
+                "reason": reason,
+                "code": code,
+            })
+        }
+
+        #[tokio::test]
+        async fn apply_uses_server_side_apply_with_field_manager() {
+            let (service, mut server) = tower_test::mock::pair::<Request<Body>, Response<Body>>();
+            let client = Client::new(service, "magnum-system");
+            let cluster = sample_cluster(
+                "calico",
+                magnum::ClusterLabels::builder()
+                    .calico_tag(Some("3.31".to_owned()))
+                    .build(),
+            );
+
+            let handle = tokio::spawn(async move {
+                let (req, send) = server.next_request().await.unwrap();
+                assert_eq!(req.method(), Method::PATCH);
+                assert_eq!(req.uri().path(), format!("{PATH}/kube-abcde"));
+                let query = req.uri().query().unwrap_or("");
+                assert!(query.contains("fieldManager=magnum-cluster-api"), "{query}");
+                assert!(query.contains("force=true"), "{query}");
+                let body = req.into_body().collect_bytes().await.unwrap();
+                let applied: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(applied["apiVersion"], "cni.vexxhost.com/v1alpha1");
+                assert_eq!(applied["kind"], "ClusterCNI");
+                assert_eq!(applied["metadata"]["name"], "kube-abcde");
+                assert_eq!(applied["spec"]["type"], "calico");
+                assert_eq!(applied["spec"]["version"], "3.31");
+                assert!(applied["spec"].get("chartRepository").is_none());
+                respond_json(send, StatusCode::OK, &applied);
+            });
+
+            let applied = apply_cluster_cni(&client, "magnum-system", &cluster, false)
+                .await
+                .expect("SSA apply failed");
+            assert_eq!(applied.spec.r#type, "calico");
+            assert_eq!(applied.spec.version.as_deref(), Some("3.31"));
+            handle.await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn get_status_returns_none_on_404() {
+            let (service, mut server) = tower_test::mock::pair::<Request<Body>, Response<Body>>();
+            let client = Client::new(service, "magnum-system");
+
+            let handle = tokio::spawn(async move {
+                let (req, send) = server.next_request().await.unwrap();
+                assert_eq!(req.method(), Method::GET);
+                assert_eq!(req.uri().path(), format!("{PATH}/kube-legacy"));
+                respond_json(send, StatusCode::NOT_FOUND, &status_err(404, "NotFound"));
+            });
+
+            let status = get_cluster_cni_status(&client, "magnum-system", "kube-legacy")
+                .await
+                .expect("get_status failed");
+            assert_eq!(status, None);
+            handle.await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn preflight_rejects_immutable_type_change_without_writing() {
+            let (service, mut server) = tower_test::mock::pair::<Request<Body>, Response<Body>>();
+            let client = Client::new(service, "magnum-system");
+            let cluster = sample_cluster("cilium", magnum::ClusterLabels::builder().build());
+            let existing = ClusterCni {
+                metadata: ObjectMeta {
+                    name: Some("kube-abcde".to_owned()),
+                    namespace: Some("magnum-system".to_owned()),
+                    ..Default::default()
+                },
+                spec: ClusterCniSpec {
+                    r#type: "calico".to_owned(),
+                    ..Default::default()
+                },
+                status: None,
+            };
+            let existing_json = serde_json::to_value(&existing).unwrap();
+
+            let handle = tokio::spawn(async move {
+                let (req, send) = server.next_request().await.unwrap();
+                assert_eq!(req.method(), Method::GET);
+                respond_json(send, StatusCode::OK, &existing_json);
+            });
+
+            let err = preflight_cluster_cni(&client, "magnum-system", &cluster, false)
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                CniError::ImmutableTypeChange { existing, requested }
+                    if existing == "calico" && requested == "cilium"
+            ));
+            handle.await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn preflight_fails_on_plain_text_404_missing_crd() {
+            let (service, mut server) = tower_test::mock::pair::<Request<Body>, Response<Body>>();
+            let client = Client::new(service, "magnum-system");
+            let cluster = sample_cluster("cilium", magnum::ClusterLabels::builder().build());
+
+            let handle = tokio::spawn(async move {
+                let (req, send) = server.next_request().await.unwrap();
+                assert_eq!(req.method(), Method::GET);
+                send.send_response(
+                    Response::builder()
+                        .status(StatusCode::NOT_FOUND)
+                        .header("content-type", "text/plain; charset=utf-8")
+                        .body(Body::from("404 page not found\n".as_bytes().to_vec()))
+                        .unwrap(),
+                );
+            });
+
+            let err = preflight_cluster_cni(&client, "magnum-system", &cluster, false)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, CniError::CrdNotInstalled));
+            handle.await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn reconcile_existing_skips_calico_without_api_calls() {
+            let (service, _server) = tower_test::mock::pair::<Request<Body>, Response<Body>>();
+            let client = Client::new(service, "magnum-system");
+            let cluster = sample_cluster("calico", magnum::ClusterLabels::builder().build());
+
+            let updated = reconcile_existing_cluster_cni(&client, "magnum-system", &cluster, true)
+                .await
+                .expect("calico should short-circuit");
+            assert_eq!(updated, None);
+        }
+
+        #[tokio::test]
+        async fn reconcile_existing_skips_missing_legacy_clustercni_even_with_legacy_tag() {
+            let (service, mut server) = tower_test::mock::pair::<Request<Body>, Response<Body>>();
+            let client = Client::new(service, "magnum-system");
+            let cluster = sample_cluster(
+                "cilium",
+                magnum::ClusterLabels::builder()
+                    .cilium_tag(Some("v1.15.3-custom".to_owned()))
+                    .build(),
+            );
+
+            let handle = tokio::spawn(async move {
+                let (req, send) = server.next_request().await.unwrap();
+                assert_eq!(req.method(), Method::GET);
+                respond_json(send, StatusCode::NOT_FOUND, &status_err(404, "NotFound"));
+            });
+
+            let updated = reconcile_existing_cluster_cni(&client, "magnum-system", &cluster, true)
+                .await
+                .expect("legacy cluster without ClusterCNI should not fail on custom tag");
+            assert_eq!(updated, None);
+            handle.await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn reconcile_existing_updates_cilium_single_node_replicas_preserving_operator_keys() {
+            let (service, mut server) = tower_test::mock::pair::<Request<Body>, Response<Body>>();
+            let client = Client::new(service, "magnum-system");
+            let cluster = sample_cluster("cilium", magnum::ClusterLabels::builder().build());
+            let mut existing = build_cluster_cni(&cluster, false).unwrap();
+            existing.metadata.namespace = Some("magnum-system".to_owned());
+            existing.metadata.resource_version = Some("9".to_owned());
+            existing.spec.provider_config.as_mut().unwrap().insert(
+                "customOperatorOverride".to_owned(),
+                json!({ "enabled": true }),
+            );
+            let existing_json = serde_json::to_value(&existing).unwrap();
+            let mut patched_resp = existing.clone();
+            patched_resp
+                .spec
+                .provider_config
+                .as_mut()
+                .unwrap()
+                .insert("operator".to_owned(), json!({ "replicas": 1 }));
+            let patched_resp_json = serde_json::to_value(&patched_resp).unwrap();
+
+            let handle = tokio::spawn(async move {
+                let (req, send) = server.next_request().await.unwrap();
+                assert_eq!(req.method(), Method::GET);
+                respond_json(send, StatusCode::OK, &existing_json);
+
+                let (req, send) = server.next_request().await.unwrap();
+                assert_eq!(req.method(), Method::PATCH);
+                let body = req.into_body().collect_bytes().await.unwrap();
+                let ops: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(
+                    ops,
+                    json!([{
+                        "op": "add",
+                        "path": "/spec/providerConfig/operator",
+                        "value": { "replicas": 1 },
+                    }])
+                );
+                respond_json(send, StatusCode::OK, &patched_resp_json);
+            });
+
+            let updated = reconcile_existing_cluster_cni(&client, "magnum-system", &cluster, true)
+                .await
+                .expect("reconcile_existing failed")
+                .expect("expected updated ClusterCni");
+            let cfg = updated.spec.provider_config.as_ref().unwrap();
+            assert_eq!(cfg.get("operator"), Some(&json!({ "replicas": 1 })));
+            assert_eq!(
+                cfg.get("customOperatorOverride"),
+                Some(&json!({ "enabled": true }))
+            );
+            handle.await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn reconcile_existing_scale_up_clears_single_node_replicas_and_preserves_image() {
+            let (service, mut server) = tower_test::mock::pair::<Request<Body>, Response<Body>>();
+            let client = Client::new(service, "magnum-system");
+            let cluster = sample_cluster(
+                "cilium",
+                magnum::ClusterLabels::builder()
+                    .container_infra_prefix(Some("registry.example.com/mirror".to_owned()))
+                    .build(),
+            );
+            let mut existing = build_cluster_cni(&cluster, true).unwrap();
+            existing.metadata.namespace = Some("magnum-system".to_owned());
+            existing.metadata.resource_version = Some("10".to_owned());
+            let existing_json = serde_json::to_value(&existing).unwrap();
+            let patched_resp_json =
+                serde_json::to_value(build_cluster_cni(&cluster, false).unwrap()).unwrap();
+
+            let handle = tokio::spawn(async move {
+                let (req, send) = server.next_request().await.unwrap();
+                assert_eq!(req.method(), Method::GET);
+                respond_json(send, StatusCode::OK, &existing_json);
+
+                let (req, send) = server.next_request().await.unwrap();
+                assert_eq!(req.method(), Method::PATCH);
+                let body = req.into_body().collect_bytes().await.unwrap();
+                let ops: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(
+                    ops,
+                    json!([
+                        { "op": "test", "path": "/spec/providerConfig/operator/replicas", "value": 1 },
+                        { "op": "remove", "path": "/spec/providerConfig/operator/replicas" },
+                    ])
+                );
+                respond_json(send, StatusCode::OK, &patched_resp_json);
+            });
+
+            let updated = reconcile_existing_cluster_cni(&client, "magnum-system", &cluster, false)
+                .await
+                .expect("scale-up reconcile failed")
+                .expect("expected updated ClusterCni");
+            let op = updated
+                .spec
+                .provider_config
+                .as_ref()
+                .unwrap()
+                .get("operator")
+                .unwrap();
+            assert!(op.get("replicas").is_none());
+            assert!(op.get("image").is_some());
+            handle.await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn reconcile_existing_scale_up_preserves_custom_operator_replicas() {
+            let (service, mut server) = tower_test::mock::pair::<Request<Body>, Response<Body>>();
+            let client = Client::new(service, "magnum-system");
+            let cluster = sample_cluster("cilium", magnum::ClusterLabels::builder().build());
+            let mut existing = build_cluster_cni(&cluster, false).unwrap();
+            existing.metadata.namespace = Some("magnum-system".to_owned());
+            existing.metadata.resource_version = Some("11".to_owned());
+            existing
+                .spec
+                .provider_config
+                .as_mut()
+                .unwrap()
+                .insert("operator".to_owned(), json!({ "replicas": 3 }));
+            let existing_json = serde_json::to_value(&existing).unwrap();
+
+            let handle = tokio::spawn(async move {
+                // Single GET, no PATCH because replicas: 3 must not be removed.
+                let (req, send) = server.next_request().await.unwrap();
+                assert_eq!(req.method(), Method::GET);
+                respond_json(send, StatusCode::OK, &existing_json);
+            });
+
+            let result = reconcile_existing_cluster_cni(&client, "magnum-system", &cluster, false)
+                .await
+                .expect("scale-up reconcile failed")
+                .expect("expected ClusterCni");
+            assert_eq!(
+                result
+                    .spec
+                    .provider_config
+                    .as_ref()
+                    .unwrap()
+                    .get("operator"),
+                Some(&json!({ "replicas": 3 }))
+            );
+            handle.await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn apply_fails_with_crd_not_installed_on_plain_text_404() {
+            let (service, mut server) = tower_test::mock::pair::<Request<Body>, Response<Body>>();
+            let client = Client::new(service, "magnum-system");
+            let cluster = sample_cluster("cilium", magnum::ClusterLabels::builder().build());
+
+            let handle = tokio::spawn(async move {
+                let (req, send) = server.next_request().await.unwrap();
+                assert_eq!(req.method(), Method::PATCH);
+                send.send_response(
+                    Response::builder()
+                        .status(StatusCode::NOT_FOUND)
+                        .header("content-type", "text/plain; charset=utf-8")
+                        .body(Body::from("404 page not found\n".as_bytes().to_vec()))
+                        .unwrap(),
+                );
+            });
+
+            let err = apply_cluster_cni(&client, "magnum-system", &cluster, false)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, CniError::CrdNotInstalled));
+            handle.await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn snapshot_and_restore_existing_spec_via_ssa() {
+            let (service, mut server) = tower_test::mock::pair::<Request<Body>, Response<Body>>();
+            let client = Client::new(service, "magnum-system");
+            let cluster = sample_cluster(
+                "calico",
+                magnum::ClusterLabels::builder()
+                    .calico_tag(Some("3.30".to_owned()))
+                    .build(),
+            );
+            let mut orig = build_cluster_cni(&cluster, false).unwrap();
+            orig.metadata.namespace = Some("magnum-system".to_owned());
+            orig.spec.chart_repository = Some("oci://mirror.example.com/charts".to_owned());
+            let orig_json = serde_json::to_value(&orig).unwrap();
+
+            let handle = tokio::spawn(async move {
+                // snapshot GET
+                let (req, send) = server.next_request().await.unwrap();
+                assert_eq!(req.method(), Method::GET);
+                respond_json(send, StatusCode::OK, &orig_json);
+
+                // restore SSA PATCH (omits operator-owned chartRepository)
+                let (req, send) = server.next_request().await.unwrap();
+                assert_eq!(req.method(), Method::PATCH);
+                let body = req.into_body().collect_bytes().await.unwrap();
+                let applied: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(applied["spec"]["type"], "calico");
+                assert_eq!(applied["spec"]["version"], "3.30");
+                assert!(applied["spec"].get("chartRepository").is_none());
+                respond_json(send, StatusCode::OK, &orig_json);
+            });
+
+            let snap = snapshot_cluster_cni(&client, "magnum-system", "kube-abcde")
+                .await
+                .expect("snapshot failed")
+                .expect("expected snapshot");
+            restore_cluster_cni(&client, "magnum-system", "kube-abcde", Some(&snap))
+                .await
+                .expect("restore failed");
+            handle.await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn restore_deletes_newly_created_cni_when_snapshot_none() {
+            let (service, mut server) = tower_test::mock::pair::<Request<Body>, Response<Body>>();
+            let client = Client::new(service, "magnum-system");
+
+            let handle = tokio::spawn(async move {
+                let (req, send) = server.next_request().await.unwrap();
+                assert_eq!(req.method(), Method::DELETE);
+                assert_eq!(req.uri().path(), format!("{PATH}/kube-abcde"));
+                respond_json(
+                    send,
+                    StatusCode::OK,
+                    &json!({ "kind": "Status", "apiVersion": "v1", "status": "Success" }),
+                );
+            });
+
+            restore_cluster_cni(&client, "magnum-system", "kube-abcde", None)
+                .await
+                .expect("restore with None snapshot should delete");
+            handle.await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn get_status_returns_none_on_plain_text_404_missing_crd() {
+            let (service, mut server) = tower_test::mock::pair::<Request<Body>, Response<Body>>();
+            let client = Client::new(service, "magnum-system");
+
+            let handle = tokio::spawn(async move {
+                let (req, send) = server.next_request().await.unwrap();
+                assert_eq!(req.method(), Method::GET);
+                assert_eq!(req.uri().path(), format!("{PATH}/kube-legacy"));
+                send.send_response(
+                    Response::builder()
+                        .status(StatusCode::NOT_FOUND)
+                        .header("content-type", "text/plain; charset=utf-8")
+                        .body(Body::from("404 page not found\n".as_bytes().to_vec()))
+                        .unwrap(),
+                );
+            });
+
+            let status = get_cluster_cni_status(&client, "magnum-system", "kube-legacy")
+                .await
+                .expect("plain-text 404 when CRD is absent should return Ok(None)");
+            assert_eq!(status, None);
+            handle.await.unwrap();
+        }
+    }
+}
+
+/// Tests against a real kube-apiserver and etcd (envtest) loaded with the
+/// upstream `ClusterCNI` CRD from `cluster-api-addon-provider-cni`.
+///
+/// Run with `cargo test --features envtest envtest`.
+#[cfg(all(test, feature = "envtest"))]
+mod envtest_tests {
+    use super::*;
+    use crate::cluster_api::clustercnis::{ClusterCniChartCredentials, ClusterCniChartTlsConfig};
+    use k8s_openapi::{
+        api::core::v1::Namespace,
+        apimachinery::pkg::apis::meta::v1::{Condition, OwnerReference, Time},
+    };
+    use kube::{
+        api::{Patch, PatchParams, PostParams},
+        config::{KubeConfigOptions, Kubeconfig},
+        Config,
+    };
+    use pretty_assertions::assert_eq;
+    use serde::Deserialize;
+
+    const NAMESPACE: &str = "magnum-system";
+    const CNI_CRD: &str =
+        include_str!("../tests/fixtures/cluster-api-addon-provider-cni-v0.1.1-crd.yaml");
+
+    fn cni_crds() -> Vec<Value> {
+        serde_yaml::Deserializer::from_str(CNI_CRD)
+            .map(|doc| Value::deserialize(doc).expect("valid ClusterCNI CRD fixture"))
+            .collect()
+    }
+
+    async fn start_envtest() -> (envtest::Server, Client) {
+        let environment = envtest::Environment::default()
+            .with_crds(cni_crds())
+            .unwrap();
+        let server = environment.create().await.expect("envtest failed to start");
+        let kubeconfig = Kubeconfig::from_yaml(server.as_ref()).unwrap();
+        let config = Config::from_custom_kubeconfig(kubeconfig, &KubeConfigOptions::default())
+            .await
+            .unwrap();
+        let client = Client::try_from(config).unwrap();
+
+        let ns: Namespace =
+            serde_json::from_value(json!({ "metadata": { "name": NAMESPACE } })).unwrap();
+        Api::<Namespace>::all(client.clone())
+            .create(&PostParams::default(), &ns)
+            .await
+            .unwrap();
+
+        (server, client)
+    }
+
+    #[tokio::test]
+    async fn envtest_clustercni_lifecycle_and_crd_validation() {
+        let (server, client) = start_envtest().await;
+        let api: Api<ClusterCni> = Api::namespaced(client.clone(), NAMESPACE);
+
+        // 1. Fresh Cilium cluster with mirror, Hubble UI, and single-node operator sizing.
+        let mut cilium_cluster = magnum::Cluster {
+            uuid: "cilium-uuid".to_owned(),
+            stack_id: Some("kube-cil01".to_owned()),
+            cluster_template: magnum::ClusterTemplate {
+                network_driver: "cilium".to_owned(),
+            },
+            labels: magnum::ClusterLabels::builder()
+                .cilium_tag(Some("1.18".to_owned()))
+                .cilium_hubble_ui_enabled("true".to_owned())
+                .container_infra_prefix(Some("registry.example.com/mirror".to_owned()))
+                .build(),
+            ..Default::default()
+        };
+
+        let created = apply_cluster_cni(&client, NAMESPACE, &cilium_cluster, true)
+            .await
+            .expect("ClusterCNI CRD should accept Cilium manifest");
+        assert_eq!(created.spec.r#type, "cilium");
+        assert_eq!(created.spec.version.as_deref(), Some("1.18"));
+        let gen1 = created.metadata.generation.unwrap();
+
+        // 2. Simulate controller fields added after creation:
+        //    ownerReference, next-kubernetes-version annotation, watch-filter label.
+        let patched = api
+            .patch(
+                "kube-cil01",
+                &PatchParams::default(),
+                &Patch::Merge(json!({
+                    "metadata": {
+                        "labels": { "cluster.x-k8s.io/watch-filter": "magnum" },
+                        "annotations": {
+                            "cni.vexxhost.com/next-kubernetes-version": "v1.34.0",
+                        },
+                        "ownerReferences": [OwnerReference {
+                            api_version: "cluster.x-k8s.io/v1beta2".to_owned(),
+                            kind: "Cluster".to_owned(),
+                            name: "kube-cil01".to_owned(),
+                            uid: "cluster-uid-1".to_owned(),
+                            ..Default::default()
+                        }],
+                    },
+                })),
+            )
+            .await
+            .unwrap();
+        let gen_after_controller = patched.metadata.generation.unwrap();
+
+        // 3. Re-applying identical desired state must be a no-op (no generation bump).
+        let unchanged = apply_cluster_cni(&client, NAMESPACE, &cilium_cluster, true)
+            .await
+            .expect("no-op apply should succeed");
+        assert_eq!(unchanged.metadata.generation, Some(gen_after_controller));
+
+        // 4. Upgrading: unpin version (auto-manage) and grow cluster past 1 node.
+        cilium_cluster.labels.cilium_tag = None;
+        let upgraded = apply_cluster_cni(&client, NAMESPACE, &cilium_cluster, false)
+            .await
+            .expect("upgrade apply should succeed");
+        assert_eq!(upgraded.spec.version, None);
+        assert_eq!(
+            upgraded
+                .metadata
+                .annotations
+                .as_ref()
+                .and_then(|a| a.get("cni.vexxhost.com/next-kubernetes-version"))
+                .map(String::as_str),
+            Some("v1.34.0")
+        );
+        assert_eq!(
+            upgraded.metadata.owner_references.as_ref().map(Vec::len),
+            Some(1)
+        );
+        let gen_upgraded = upgraded.metadata.generation.unwrap();
+        assert!(gen_upgraded > gen1);
+
+        // 4b. Pre-existing ClusterCNI with operator-configured immutable chartRepository,
+        //     chartCredentials, and chartTLSConfig survives an upgrade without failing
+        //     the CRD's CEL immutability check.
+        let mut mirrored_cni = ClusterCni {
+            metadata: ObjectMeta {
+                name: Some("kube-mir01".to_owned()),
+                ..Default::default()
+            },
+            spec: ClusterCniSpec {
+                r#type: "calico".to_owned(),
+                version: Some("3.30".to_owned()),
+                chart_repository: Some("oci://mirror.example.com/charts".to_owned()),
+                chart_credentials: Some(ClusterCniChartCredentials {
+                    secret_name: "mirror-auth".to_owned(),
+                    key: ".dockerconfigjson".to_owned(),
+                }),
+                chart_tls_config: Some(ClusterCniChartTlsConfig {
+                    ca_secret_name: Some("mirror-ca".to_owned()),
+                    insecure_skip_tls_verify: None,
+                }),
+                ..Default::default()
+            },
+            status: None,
+        };
+        mirrored_cni = api
+            .create(&PostParams::default(), &mirrored_cni)
+            .await
+            .unwrap();
+        assert_eq!(
+            mirrored_cni.spec.chart_repository.as_deref(),
+            Some("oci://mirror.example.com/charts")
+        );
+        let mirrored_cluster = magnum::Cluster {
+            uuid: "mirrored-uuid".to_owned(),
+            stack_id: Some("kube-mir01".to_owned()),
+            cluster_template: magnum::ClusterTemplate {
+                network_driver: "calico".to_owned(),
+            },
+            labels: magnum::ClusterLabels::builder()
+                .calico_tag(Some("3.31".to_owned()))
+                .build(),
+            ..Default::default()
+        };
+        let upgraded_mirrored = apply_cluster_cni(&client, NAMESPACE, &mirrored_cluster, false)
+            .await
+            .expect("upgrade apply must preserve immutable chartRepository");
+        assert_eq!(upgraded_mirrored.spec.version.as_deref(), Some("3.31"));
+        assert_eq!(
+            upgraded_mirrored.spec.chart_repository.as_deref(),
+            Some("oci://mirror.example.com/charts")
+        );
+        assert_eq!(
+            upgraded_mirrored.spec.chart_credentials,
+            mirrored_cni.spec.chart_credentials
+        );
+        assert_eq!(
+            upgraded_mirrored.spec.chart_tls_config,
+            mirrored_cni.spec.chart_tls_config
+        );
+
+        // 4c. Snapshot + SSA upgrade + SSA rollback restores version while
+        //     preserving operator-owned chartRepository, AND RFC 6902 scale-down /
+        //     scale-up patches only operator.replicas on Cilium.
+        let snap = snapshot_cluster_cni(&client, NAMESPACE, "kube-mir01")
+            .await
+            .unwrap()
+            .unwrap();
+        let mut bumped_mirrored = mirrored_cluster.clone();
+        bumped_mirrored.labels.calico_tag = Some("3.32".to_owned());
+        let bumped = apply_cluster_cni(&client, NAMESPACE, &bumped_mirrored, false)
+            .await
+            .unwrap();
+        assert_eq!(bumped.spec.version.as_deref(), Some("3.32"));
+        restore_cluster_cni(&client, NAMESPACE, "kube-mir01", Some(&snap))
+            .await
+            .unwrap();
+        let rolled_back = api.get("kube-mir01").await.unwrap();
+        assert_eq!(rolled_back.spec.version.as_deref(), Some("3.31"));
+        assert_eq!(
+            rolled_back.spec.chart_repository.as_deref(),
+            Some("oci://mirror.example.com/charts")
+        );
+
+        let scaled_down = reconcile_existing_cluster_cni(&client, NAMESPACE, &cilium_cluster, true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            scaled_down
+                .spec
+                .provider_config
+                .as_ref()
+                .and_then(|m| m.get("operator"))
+                .and_then(|v| v.get("replicas")),
+            Some(&json!(1))
+        );
+        let scaled_up = reconcile_existing_cluster_cni(&client, NAMESPACE, &cilium_cluster, false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(scaled_up
+            .spec
+            .provider_config
+            .as_ref()
+            .and_then(|m| m.get("operator"))
+            .and_then(|v| v.get("replicas"))
+            .is_none());
+        let gen_upgraded = scaled_up.metadata.generation.unwrap();
+
+        // 5. Status evaluation via real status subresource.
+        let before_status = get_cluster_cni_status(&client, NAMESPACE, "kube-cil01")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!before_status.ready);
+        assert!(!before_status.terminal_failure);
+
+        api.patch_status(
+            "kube-cil01",
+            &PatchParams::default(),
+            &Patch::Merge(json!({
+                "status": {
+                    "observedGeneration": gen_upgraded,
+                    "observedVersion": "1.19.11",
+                    "targetVersion": "1.19.11",
+                    "conditions": [Condition {
+                        type_: "Ready".to_owned(),
+                        status: "True".to_owned(),
+                        reason: "Ready".to_owned(),
+                        message: "cilium 1.19.11 is running".to_owned(),
+                        last_transition_time: Time(k8s_openapi::jiff::Timestamp::now()),
+                        observed_generation: Some(gen_upgraded),
+                    }],
+                },
+            })),
+        )
+        .await
+        .unwrap();
+
+        // While cni.vexxhost.com/next-kubernetes-version="v1.34.0" is set and
+        // status.observedNextKubernetesVersion has not caught up, ready stays false.
+        let unacked_status = get_cluster_cni_status(&client, NAMESPACE, "kube-cil01")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!unacked_status.ready);
+
+        api.patch_status(
+            "kube-cil01",
+            &PatchParams::default(),
+            &Patch::Merge(json!({
+                "status": {
+                    "observedNextKubernetesVersion": "v1.34.0",
+                },
+            })),
+        )
+        .await
+        .unwrap();
+
+        let ready_status = get_cluster_cni_status(&client, NAMESPACE, "kube-cil01")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(ready_status.ready);
+        assert!(!ready_status.terminal_failure);
+        assert_eq!(ready_status.observed_version.as_deref(), Some("1.19.11"));
+
+        // 6. Calico cluster with imageRepository mirror.
+        let calico_cluster = magnum::Cluster {
+            uuid: "calico-uuid".to_owned(),
+            stack_id: Some("kube-cal01".to_owned()),
+            cluster_template: magnum::ClusterTemplate {
+                network_driver: "calico".to_owned(),
+            },
+            labels: magnum::ClusterLabels::builder()
+                .container_infra_prefix(Some("registry.example.com/mirror".to_owned()))
+                .build(),
+            ..Default::default()
+        };
+        let calico_cni = apply_cluster_cni(&client, NAMESPACE, &calico_cluster, false)
+            .await
+            .expect("ClusterCNI CRD should accept Calico manifest");
+        assert_eq!(calico_cni.spec.r#type, "calico");
+        assert_eq!(calico_cni.spec.version, None);
+        assert_eq!(
+            calico_cni.spec.image_repository.as_deref(),
+            Some("registry.example.com/mirror")
+        );
+        assert_eq!(calico_cni.spec.provider_config, None);
+
+        // 7. Delete is idempotent.
+        delete_cluster_cni(&client, NAMESPACE, &cilium_cluster)
+            .await
+            .unwrap();
+        delete_cluster_cni(&client, NAMESPACE, &cilium_cluster)
+            .await
+            .unwrap();
+        assert_eq!(
+            get_cluster_cni_status(&client, NAMESPACE, "kube-cil01")
+                .await
+                .unwrap(),
+            None
+        );
+
+        server.destroy().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn envtest_missing_clustercni_crd_returns_none() {
+        let environment = envtest::Environment::default();
+        let server = environment.create().await.expect("envtest failed to start");
+        let kubeconfig = Kubeconfig::from_yaml(server.as_ref()).unwrap();
+        let config = Config::from_custom_kubeconfig(kubeconfig, &KubeConfigOptions::default())
+            .await
+            .unwrap();
+        let client = Client::try_from(config).unwrap();
+
+        let ns: Namespace =
+            serde_json::from_value(json!({ "metadata": { "name": NAMESPACE } })).unwrap();
+        Api::<Namespace>::all(client.clone())
+            .create(&PostParams::default(), &ns)
+            .await
+            .unwrap();
+
+        let status = get_cluster_cni_status(&client, NAMESPACE, "kube-legacy")
+            .await
+            .expect("missing ClusterCNI CRD should yield Ok(None)");
+        assert_eq!(status, None);
+
+        let legacy_cluster = magnum::Cluster {
+            uuid: "legacy-uuid".to_owned(),
+            stack_id: Some("kube-legacy".to_owned()),
+            cluster_template: magnum::ClusterTemplate {
+                network_driver: "calico".to_owned(),
+            },
+            ..Default::default()
+        };
+        delete_cluster_cni(&client, NAMESPACE, &legacy_cluster)
+            .await
+            .expect("delete_cluster_cni should ignore missing ClusterCNI CRD");
+
+        assert!(matches!(
+            preflight_cluster_cni(&client, NAMESPACE, &legacy_cluster, false).await,
+            Err(CniError::CrdNotInstalled)
+        ));
+        assert!(matches!(
+            apply_cluster_cni(&client, NAMESPACE, &legacy_cluster, false).await,
+            Err(CniError::CrdNotInstalled)
+        ));
+
+        server.destroy().await.unwrap();
+    }
+}
