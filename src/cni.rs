@@ -489,12 +489,19 @@ struct ClusterCniSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     labels: Option<BTreeMap<String, String>>,
     spec: Value,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    restore_single_node_replicas: bool,
+}
+
+fn has_single_node_operator_replicas(spec: &Value) -> bool {
+    spec.pointer("/providerConfig/operator/replicas") == Some(&json!(1))
 }
 
 /// Snapshot the Magnum-managed `ClusterCNI` fields as JSON (or `None` if
 /// absent) so `upgrade_cluster` can roll back a `ClusterCNI` write via
 /// Server-Side Apply without losing `metadata.labels["cluster-uuid"]` or
-/// stealing ownership of operator-managed `spec.providerConfig` keys.
+/// stealing ownership of operator-managed `spec.providerConfig` /
+/// `spec.imageRepository` keys.
 pub async fn snapshot_cluster_cni(
     client: &Client,
     namespace: &str,
@@ -505,6 +512,10 @@ pub async fn snapshot_cluster_cni(
         return Ok(None);
     };
     let remote_val = serde_json::to_value(&remote)?;
+    let remote_had_single_node_replicas = remote.spec.r#type == CniDriver::Cilium.as_ref()
+        && remote_val
+            .get("spec")
+            .is_some_and(has_single_node_operator_replicas);
 
     let managed_fields_v1 = remote
         .metadata
@@ -514,12 +525,13 @@ pub async fn snapshot_cluster_cni(
             entries.iter().find(|entry| {
                 entry.manager.as_deref() == Some(FIELD_MANAGER)
                     && entry.operation.as_deref() == Some("Apply")
+                    && entry.subresource.as_deref().unwrap_or("").is_empty()
             })
         })
         .and_then(|entry| entry.fields_v1.as_ref())
         .and_then(|fv1| fv1.0.as_object());
 
-    let snapshot = if let Some(fields_v1) = managed_fields_v1 {
+    let (labels, spec) = if let Some(fields_v1) = managed_fields_v1 {
         let projected = project_fields_v1(&remote_val, fields_v1);
         let labels = projected
             .pointer("/metadata/labels")
@@ -531,8 +543,12 @@ pub async fn snapshot_cluster_cni(
                 .entry("type".to_owned())
                 .or_insert_with(|| json!(remote.spec.r#type));
         }
-        ClusterCniSnapshot { labels, spec }
+        (labels, spec)
     } else {
+        // No `FIELD_MANAGER` Apply entry exists yet (for example an operator
+        // pre-created the ClusterCNI). Only snapshot `type` and `version` so
+        // forced SSA rollback never steals ownership of operator-managed
+        // `providerConfig` or `imageRepository` fields.
         let labels = remote
             .metadata
             .labels
@@ -542,14 +558,17 @@ pub async fn snapshot_cluster_cni(
         let managed = ClusterCniSpec {
             r#type: remote.spec.r#type,
             version: remote.spec.version,
-            image_repository: remote.spec.image_repository,
-            provider_config: remote.spec.provider_config,
             ..Default::default()
         };
-        ClusterCniSnapshot {
-            labels,
-            spec: serde_json::to_value(&managed)?,
-        }
+        (labels, serde_json::to_value(&managed)?)
+    };
+
+    let restore_single_node_replicas =
+        remote_had_single_node_replicas && !has_single_node_operator_replicas(&spec);
+    let snapshot = ClusterCniSnapshot {
+        labels,
+        spec,
+        restore_single_node_replicas,
     };
 
     Ok(Some(serde_json::to_string(&snapshot)?))
@@ -580,12 +599,27 @@ pub async fn restore_cluster_cni(
         "metadata": metadata,
         "spec": snapshot.spec,
     });
-    api.patch(
-        cluster_name,
-        &PatchParams::apply(FIELD_MANAGER).force(),
-        &Patch::Apply(&payload),
-    )
-    .await?;
+    let restored = api
+        .patch(
+            cluster_name,
+            &PatchParams::apply(FIELD_MANAGER).force(),
+            &Patch::Apply(&payload),
+        )
+        .await?;
+    // If `operator.replicas: 1` was previously applied outside SSA (by
+    // `reconcile_existing_cluster_cni` on scale-down), the failed single-node
+    // SSA upgrade took ownership of it and rollback's SSA apply removed it.
+    // Re-apply via JSON Patch so 1-node Cilium clusters stay schedulable.
+    if snapshot.restore_single_node_replicas {
+        if let Some(patch) = cilium_operator_replicas_patch(&restored, true) {
+            api.patch(
+                cluster_name,
+                &PatchParams::default(),
+                &Patch::Json::<()>(patch),
+            )
+            .await?;
+        }
+    }
     Ok(())
 }
 
@@ -662,15 +696,11 @@ fn cilium_operator_replicas_patch(cni: &ClusterCni, is_single_node: bool) -> Opt
 pub async fn reconcile_existing_cluster_cni(
     client: &Client,
     namespace: &str,
-    cluster: &magnum::Cluster,
+    cluster_name: &str,
     is_single_node: bool,
 ) -> Result<Option<ClusterCni>, CniError> {
-    if CniDriver::from_str(&cluster.cluster_template.network_driver) != Ok(CniDriver::Cilium) {
-        return Ok(None);
-    }
-    let stack_id = cluster.stack_id()?;
     let api: Api<ClusterCni> = Api::namespaced(client.clone(), namespace);
-    let Some(remote) = get_cluster_cni_opt(&api, &stack_id).await? else {
+    let Some(remote) = get_cluster_cni_opt(&api, cluster_name).await? else {
         return Ok(None);
     };
     if remote.spec.r#type != CniDriver::Cilium.as_ref() {
@@ -681,7 +711,7 @@ pub async fn reconcile_existing_cluster_cni(
     };
     Ok(Some(
         api.patch(
-            &stack_id,
+            cluster_name,
             &PatchParams::default(),
             &Patch::Json::<()>(patch),
         )
@@ -1720,27 +1750,34 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn reconcile_existing_skips_calico_without_api_calls() {
-            let (service, _server) = tower_test::mock::pair::<Request<Body>, Response<Body>>();
+        async fn reconcile_existing_skips_calico_without_patching() {
+            let (service, mut server) = tower_test::mock::pair::<Request<Body>, Response<Body>>();
             let client = Client::new(service, "magnum-system");
-            let cluster = sample_cluster("calico", magnum::ClusterLabels::builder().build());
+            let calico = build_cluster_cni(
+                &sample_cluster("calico", magnum::ClusterLabels::builder().build()),
+                false,
+            )
+            .unwrap();
+            let calico_json = serde_json::to_value(&calico).unwrap();
 
-            let updated = reconcile_existing_cluster_cni(&client, "magnum-system", &cluster, true)
-                .await
-                .expect("calico should short-circuit");
+            let handle = tokio::spawn(async move {
+                let (req, send) = server.next_request().await.unwrap();
+                assert_eq!(req.method(), Method::GET);
+                respond_json(send, StatusCode::OK, &calico_json);
+            });
+
+            let updated =
+                reconcile_existing_cluster_cni(&client, "magnum-system", "kube-abcde", true)
+                    .await
+                    .expect("calico should short-circuit without patching");
             assert_eq!(updated, None);
+            handle.await.unwrap();
         }
 
         #[tokio::test]
-        async fn reconcile_existing_skips_missing_legacy_clustercni_even_with_legacy_tag() {
+        async fn reconcile_existing_skips_missing_legacy_clustercni() {
             let (service, mut server) = tower_test::mock::pair::<Request<Body>, Response<Body>>();
             let client = Client::new(service, "magnum-system");
-            let cluster = sample_cluster(
-                "cilium",
-                magnum::ClusterLabels::builder()
-                    .cilium_tag(Some("v1.15.3-custom".to_owned()))
-                    .build(),
-            );
 
             let handle = tokio::spawn(async move {
                 let (req, send) = server.next_request().await.unwrap();
@@ -1748,9 +1785,10 @@ mod tests {
                 respond_json(send, StatusCode::NOT_FOUND, &status_err(404, "NotFound"));
             });
 
-            let updated = reconcile_existing_cluster_cni(&client, "magnum-system", &cluster, true)
-                .await
-                .expect("legacy cluster without ClusterCNI should not fail on custom tag");
+            let updated =
+                reconcile_existing_cluster_cni(&client, "magnum-system", "kube-abcde", true)
+                    .await
+                    .expect("legacy cluster without ClusterCNI should return Ok(None)");
             assert_eq!(updated, None);
             handle.await.unwrap();
         }
@@ -1797,10 +1835,11 @@ mod tests {
                 respond_json(send, StatusCode::OK, &patched_resp_json);
             });
 
-            let updated = reconcile_existing_cluster_cni(&client, "magnum-system", &cluster, true)
-                .await
-                .expect("reconcile_existing failed")
-                .expect("expected updated ClusterCni");
+            let updated =
+                reconcile_existing_cluster_cni(&client, "magnum-system", "kube-abcde", true)
+                    .await
+                    .expect("reconcile_existing failed")
+                    .expect("expected updated ClusterCni");
             let cfg = updated.spec.provider_config.as_ref().unwrap();
             assert_eq!(cfg.get("operator"), Some(&json!({ "replicas": 1 })));
             assert_eq!(
@@ -1846,10 +1885,11 @@ mod tests {
                 respond_json(send, StatusCode::OK, &patched_resp_json);
             });
 
-            let updated = reconcile_existing_cluster_cni(&client, "magnum-system", &cluster, false)
-                .await
-                .expect("scale-up reconcile failed")
-                .expect("expected updated ClusterCni");
+            let updated =
+                reconcile_existing_cluster_cni(&client, "magnum-system", "kube-abcde", false)
+                    .await
+                    .expect("scale-up reconcile failed")
+                    .expect("expected updated ClusterCni");
             let op = updated
                 .spec
                 .provider_config
@@ -1885,10 +1925,11 @@ mod tests {
                 respond_json(send, StatusCode::OK, &existing_json);
             });
 
-            let result = reconcile_existing_cluster_cni(&client, "magnum-system", &cluster, false)
-                .await
-                .expect("scale-up reconcile failed")
-                .expect("expected ClusterCni");
+            let result =
+                reconcile_existing_cluster_cni(&client, "magnum-system", "kube-abcde", false)
+                    .await
+                    .expect("scale-up reconcile failed")
+                    .expect("expected ClusterCni");
             assert_eq!(
                 result
                     .spec
@@ -2285,10 +2326,11 @@ mod envtest_tests {
             Some("oci://mirror.example.com/charts")
         );
 
-        let scaled_down = reconcile_existing_cluster_cni(&client, NAMESPACE, &cilium_cluster, true)
-            .await
-            .unwrap()
-            .unwrap();
+        let scaled_down =
+            reconcile_existing_cluster_cni(&client, NAMESPACE, "kube-cil01", true)
+                .await
+                .unwrap()
+                .unwrap();
         assert_eq!(
             scaled_down
                 .spec
@@ -2298,6 +2340,30 @@ mod envtest_tests {
                 .and_then(|v| v.get("replicas")),
             Some(&json!(1))
         );
+        // 4d-pre: Rollback on a 1-node Cilium cluster scaled down via JSON Patch
+        //         must preserve operator.replicas: 1 after a failed single-node SSA
+        //         upgrade (which temporarily took ownership under FIELD_MANAGER).
+        let single_node_snap = snapshot_cluster_cni(&client, NAMESPACE, "kube-cil01")
+            .await
+            .unwrap()
+            .unwrap();
+        apply_cluster_cni(&client, NAMESPACE, &cilium_cluster, true)
+            .await
+            .unwrap();
+        restore_cluster_cni(&client, NAMESPACE, "kube-cil01", Some(&single_node_snap))
+            .await
+            .unwrap();
+        let rolled_back_single = api.get("kube-cil01").await.unwrap();
+        assert_eq!(
+            rolled_back_single
+                .spec
+                .provider_config
+                .as_ref()
+                .and_then(|m| m.get("operator"))
+                .and_then(|v| v.get("replicas")),
+            Some(&json!(1))
+        );
+
         // 4d. Multi-node apply_cluster_cni clears stale JSON-patched operator.replicas: 1
         //     even when a prior best-effort scale-up patch was skipped/failed.
         let recovered = apply_cluster_cni(&client, NAMESPACE, &cilium_cluster, false)
@@ -2310,6 +2376,71 @@ mod envtest_tests {
             .and_then(|m| m.get("operator"))
             .and_then(|v| v.get("replicas"))
             .is_none());
+
+        // 4e-op: Operator-created Calico ClusterCNI (no FIELD_MANAGER Apply entry
+        //        yet) with custom providerConfig survives snapshot -> apply ->
+        //        restore -> subsequent apply without losing operator providerConfig.
+        let op_calico = ClusterCni {
+            metadata: ObjectMeta {
+                name: Some("kube-op01".to_owned()),
+                ..Default::default()
+            },
+            spec: ClusterCniSpec {
+                r#type: "calico".to_owned(),
+                version: Some("3.30".to_owned()),
+                provider_config: Some(btreemap! {
+                    "installation".to_owned() => json!({ "calicoNetwork": { "mtu": 1450 } }),
+                }),
+                ..Default::default()
+            },
+            status: None,
+        };
+        api.create(&PostParams::default(), &op_calico)
+            .await
+            .unwrap();
+        let op_snap = snapshot_cluster_cni(&client, NAMESPACE, "kube-op01")
+            .await
+            .unwrap()
+            .unwrap();
+        let op_cluster = magnum::Cluster {
+            uuid: "op-calico-uuid".to_owned(),
+            stack_id: Some("kube-op01".to_owned()),
+            cluster_template: magnum::ClusterTemplate {
+                network_driver: "calico".to_owned(),
+            },
+            labels: magnum::ClusterLabels::builder()
+                .calico_tag(Some("3.31".to_owned()))
+                .build(),
+            ..Default::default()
+        };
+        apply_cluster_cni(&client, NAMESPACE, &op_cluster, false)
+            .await
+            .unwrap();
+        restore_cluster_cni(&client, NAMESPACE, "kube-op01", Some(&op_snap))
+            .await
+            .unwrap();
+        let op_rolled_back = api.get("kube-op01").await.unwrap();
+        assert_eq!(op_rolled_back.spec.version.as_deref(), Some("3.30"));
+        assert_eq!(
+            op_rolled_back
+                .spec
+                .provider_config
+                .as_ref()
+                .and_then(|m| m.get("installation")),
+            Some(&json!({ "calicoNetwork": { "mtu": 1450 } }))
+        );
+        let op_next_upgrade = apply_cluster_cni(&client, NAMESPACE, &op_cluster, false)
+            .await
+            .unwrap();
+        assert_eq!(op_next_upgrade.spec.version.as_deref(), Some("3.31"));
+        assert_eq!(
+            op_next_upgrade
+                .spec
+                .provider_config
+                .as_ref()
+                .and_then(|m| m.get("installation")),
+            Some(&json!({ "calicoNetwork": { "mtu": 1450 } }))
+        );
 
         // 4e. Snapshot -> upgrade -> SSA rollback -> subsequent upgrade on a
         //     Magnum-managed Cilium ClusterCNI with an operator-owned
@@ -2406,7 +2537,7 @@ mod envtest_tests {
         );
 
         let scaled_down_again =
-            reconcile_existing_cluster_cni(&client, NAMESPACE, &cilium_cluster, true)
+            reconcile_existing_cluster_cni(&client, NAMESPACE, "kube-cil01", true)
                 .await
                 .unwrap()
                 .unwrap();
@@ -2419,7 +2550,7 @@ mod envtest_tests {
                 .and_then(|v| v.get("replicas")),
             Some(&json!(1))
         );
-        let scaled_up = reconcile_existing_cluster_cni(&client, NAMESPACE, &cilium_cluster, false)
+        let scaled_up = reconcile_existing_cluster_cni(&client, NAMESPACE, "kube-cil01", false)
             .await
             .unwrap()
             .unwrap();

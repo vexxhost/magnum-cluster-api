@@ -1438,8 +1438,28 @@ def test_reconcile_cni_node_sizing_tracks_cilium_scale_changes(
         cluster_obj, updated_nodegroup=worker_node_group_obj
     )
     ubuntu_driver.rust_driver.reconcile_existing_cluster_cni.assert_called_once_with(
-        cluster_obj, is_single_node=True
+        cluster_obj.stack_id, is_single_node=True
     )
+
+    # Legacy Cilium cluster lacking kube_tag still reconciles via stack_id
+    ubuntu_driver.rust_driver.reset_mock()
+    cluster_obj.labels = {}
+    ubuntu_driver._reconcile_cni_node_sizing(
+        cluster_obj, updated_nodegroup=worker_node_group_obj
+    )
+    ubuntu_driver.rust_driver.reconcile_existing_cluster_cni.assert_called_once_with(
+        cluster_obj.stack_id, is_single_node=True
+    )
+
+    # Missing stack_id skips CNI node sizing reconciliation
+    ubuntu_driver.rust_driver.reset_mock()
+    orig_stack_id = cluster_obj.stack_id
+    cluster_obj.stack_id = None
+    ubuntu_driver._reconcile_cni_node_sizing(
+        cluster_obj, updated_nodegroup=worker_node_group_obj
+    )
+    ubuntu_driver.rust_driver.reconcile_existing_cluster_cni.assert_not_called()
+    cluster_obj.stack_id = orig_stack_id
 
     # Calico clusters skip CNI node sizing reconciliation entirely
     ubuntu_driver.rust_driver.reset_mock()
@@ -1502,7 +1522,7 @@ def test_update_nodegroup_reconciles_cni_before_patch_on_scale_down_and_after_on
             "cluster.save",
         ]
         ubuntu_driver.rust_driver.reconcile_existing_cluster_cni.assert_called_once_with(
-            cluster_obj, is_single_node=True
+            cluster_obj.stack_id, is_single_node=True
         )
 
         # Scale up to 2+ nodes: patch & save BEFORE best-effort CNI reconcile
@@ -1517,7 +1537,7 @@ def test_update_nodegroup_reconciles_cni_before_patch_on_scale_down_and_after_on
             "reconcile_cni",
         ]
         ubuntu_driver.rust_driver.reconcile_existing_cluster_cni.assert_called_once_with(
-            cluster_obj, is_single_node=False
+            cluster_obj.stack_id, is_single_node=False
         )
     finally:
         ubuntu_driver.rust_driver.reconcile_existing_cluster_cni.side_effect = None
@@ -1565,14 +1585,14 @@ def test_create_and_delete_nodegroup_reconcile_cilium_node_sizing(
     )
     ubuntu_driver.create_nodegroup(context, cluster_obj, extra_ng)
     ubuntu_driver.rust_driver.reconcile_existing_cluster_cni.assert_called_once_with(
-        cluster_obj, is_single_node=False
+        cluster_obj.stack_id, is_single_node=False
     )
 
     # delete_nodegroup leaving only 1 master -> is_single_node=True
     ubuntu_driver.rust_driver.reconcile_existing_cluster_cni.reset_mock()
     ubuntu_driver.delete_nodegroup(context, cluster_obj, worker_node_group_obj)
     ubuntu_driver.rust_driver.reconcile_existing_cluster_cni.assert_called_once_with(
-        cluster_obj, is_single_node=True
+        cluster_obj.stack_id, is_single_node=True
     )
 
 

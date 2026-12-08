@@ -417,21 +417,19 @@ impl Driver {
 
     /// Reconcile an existing `ClusterCNI` (no-op if none exists) to keep
     /// Cilium's single-node `operator.replicas` aligned after nodegroup changes.
-    #[pyo3(signature = (cluster, is_single_node=false))]
+    #[pyo3(signature = (cluster_name, is_single_node=false))]
     fn reconcile_existing_cluster_cni(
         &self,
         py: Python<'_>,
-        cluster: Py<PyAny>,
+        cluster_name: String,
         is_single_node: bool,
     ) -> PyResult<()> {
-        let cluster: magnum::Cluster = cluster.extract(py)?;
-
         Python::detach(py, || {
             get_runtime().block_on(async {
                 cni::reconcile_existing_cluster_cni(
                     &self.client,
                     &self.namespace,
-                    &cluster,
+                    &cluster_name,
                     is_single_node,
                 )
                 .await?;

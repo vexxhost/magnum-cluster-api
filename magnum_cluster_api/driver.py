@@ -237,14 +237,14 @@ class BaseDriver(driver.Driver):
         updated_nodegroup: magnum_objects.NodeGroup | None = None,
         best_effort: bool = False,
     ):
-        if cluster.cluster_template.network_driver != "cilium":
+        if cluster.cluster_template.network_driver != "cilium" or not cluster.stack_id:
             return
         is_single_node = self._target_is_single_node(
             cluster, updated_nodegroup=updated_nodegroup
         )
         try:
             self.rust_driver.reconcile_existing_cluster_cni(
-                cluster, is_single_node=is_single_node
+                cluster.stack_id, is_single_node=is_single_node
             )
         except Exception:
             if not best_effort:
