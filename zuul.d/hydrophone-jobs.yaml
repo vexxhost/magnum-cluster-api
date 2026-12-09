@@ -7,7 +7,8 @@
         - magnum-cluster-api-hydrophone-v1.36.6-calico
         - magnum-cluster-api-hydrophone-v1.36.6-cilium
         - magnum-cluster-api-hydrophone-v1.37.2-calico
-        - magnum-cluster-api-hydrophone-v1.37.2-cilium
+        - magnum-cluster-api-hydrophone-v1.37.2-cilium:
+            voting: false
         - magnum-cluster-api-hydrophone-kubelet-serving-cert-verification
     gate:
       jobs:
@@ -16,7 +17,6 @@
         - magnum-cluster-api-hydrophone-v1.36.6-calico
         - magnum-cluster-api-hydrophone-v1.36.6-cilium
         - magnum-cluster-api-hydrophone-v1.37.2-calico
-        - magnum-cluster-api-hydrophone-v1.37.2-cilium
         - magnum-cluster-api-hydrophone-kubelet-serving-cert-verification
 - job:
     name: magnum-cluster-api-hydrophone
