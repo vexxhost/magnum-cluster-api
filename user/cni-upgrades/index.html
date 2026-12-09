@@ -1,0 +1,1598 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+      
+      
+      
+        <link rel="prev" href="../getting-started/">
+      
+      
+        <link rel="next" href="../configs/">
+      
+      <link rel="icon" href="../../assets/images/favicon.png">
+      <meta name="generator" content="mkdocs-1.4.3, mkdocs-material-9.1.15">
+    
+    
+      
+        <title>CNI Upgrade Guide - Cluster API driver for Magnum</title>
+      
+    
+    
+      <link rel="stylesheet" href="../../assets/stylesheets/main.26e3688c.min.css">
+      
+      
+
+    
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
+      
+    
+    
+    <script>__md_scope=new URL("../..",location),__md_hash=e=>[...e].reduce((e,_)=>(e<<5)-e+_.charCodeAt(0),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+    
+  </head>
+  
+  
+    <body dir="ltr">
+  
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&"object"==typeof palette.color)for(var key of Object.keys(palette.color))document.body.setAttribute("data-md-color-"+key,palette.color[key])</script>
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#cni-upgrade-guide" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+    
+      
+
+  
+
+<header class="md-header md-header--shadow" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href="../.." title="Cluster API driver for Magnum" class="md-header__button md-logo" aria-label="Cluster API driver for Magnum" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54Z"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3V6m0 5h18v2H3v-2m0 5h18v2H3v-2Z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            Cluster API driver for Magnum
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              CNI Upgrade Guide
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+    
+    
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+<nav class="md-nav md-nav--primary" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href="../.." title="Cluster API driver for Magnum" class="md-nav__button md-logo" aria-label="Cluster API driver for Magnum" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54Z"/></svg>
+
+    </a>
+    Cluster API driver for Magnum
+  </label>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+      
+
+  
+  
+    
+  
+  
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--nested">
+      
+      
+      
+      
+      <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_1" checked>
+      
+      
+      
+        <label class="md-nav__link" for="__nav_1" id="__nav_1_label" tabindex="0">
+          User Guide
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_1_label" aria-expanded="true">
+        <label class="md-nav__title" for="__nav_1">
+          <span class="md-nav__icon md-icon"></span>
+          User Guide
+        </label>
+        <ul class="md-nav__list" data-md-scrollfix>
+          
+            
+              
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../getting-started/" class="md-nav__link">
+        Getting Started
+      </a>
+    </li>
+  
+
+            
+          
+            
+              
+  
+  
+    
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          CNI Upgrade Guide
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        CNI Upgrade Guide
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#prerequisites" class="md-nav__link">
+    Prerequisites
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#cilium-upgrade" class="md-nav__link">
+    Cilium Upgrade
+  </a>
+  
+    <nav class="md-nav" aria-label="Cilium Upgrade">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#supported-upgrade-path" class="md-nav__link">
+    Supported upgrade path
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#step-1-add-the-cilium-helm-repository" class="md-nav__link">
+    Step 1 — Add the Cilium Helm repository
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#step-2-identify-your-current-configuration" class="md-nav__link">
+    Step 2 — Identify your current configuration
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#step-3-prepare-the-values-file" class="md-nav__link">
+    Step 3 — Prepare the values file
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#step-4-pre-flight-check-recommended" class="md-nav__link">
+    Step 4 — Pre-flight check (recommended)
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#step-5-perform-the-upgrade" class="md-nav__link">
+    Step 5 — Perform the upgrade
+  </a>
+  
+    <nav class="md-nav" aria-label="Step 5 — Perform the upgrade">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#option-a-install-as-a-helm-release-recommended-for-ongoing-management" class="md-nav__link">
+    Option A — Install as a Helm release (recommended for ongoing management)
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#option-b-template-and-apply-manually" class="md-nav__link">
+    Option B — Template and apply manually
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#step-6-verify-the-upgrade" class="md-nav__link">
+    Step 6 — Verify the upgrade
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#step-7-prevent-magnum-from-reverting-the-upgrade" class="md-nav__link">
+    Step 7 — Prevent Magnum from reverting the upgrade
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#cilium-values-file" class="md-nav__link">
+    Cilium values file
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#calico-upgrade" class="md-nav__link">
+    Calico Upgrade
+  </a>
+  
+    <nav class="md-nav" aria-label="Calico Upgrade">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#supported-upgrade-path_1" class="md-nav__link">
+    Supported upgrade path
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#method-1-manifest-based-upgrade-matches-magnum-deployment-model" class="md-nav__link">
+    Method 1 — Manifest-based upgrade (matches Magnum deployment model)
+  </a>
+  
+    <nav class="md-nav" aria-label="Method 1 — Manifest-based upgrade (matches Magnum deployment model)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#step-1-identify-the-current-version" class="md-nav__link">
+    Step 1 — Identify the current version
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#step-2-download-the-target-version-manifest" class="md-nav__link">
+    Step 2 — Download the target version manifest
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#step-3-review-and-adjust-the-manifest" class="md-nav__link">
+    Step 3 — Review and adjust the manifest
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#step-4-apply-the-upgraded-manifest" class="md-nav__link">
+    Step 4 — Apply the upgraded manifest
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#step-5-verify-the-upgrade" class="md-nav__link">
+    Step 5 — Verify the upgrade
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#method-2-migrate-to-calico-operator-with-helm-recommended-for-ongoing-management" class="md-nav__link">
+    Method 2 — Migrate to Calico Operator with Helm (recommended for ongoing management)
+  </a>
+  
+    <nav class="md-nav" aria-label="Method 2 — Migrate to Calico Operator with Helm (recommended for ongoing management)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#step-1-add-the-calico-helm-repository" class="md-nav__link">
+    Step 1 — Add the Calico Helm repository
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#step-2-prepare-the-values-file" class="md-nav__link">
+    Step 2 — Prepare the values file
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#step-3-install-the-tigera-operator" class="md-nav__link">
+    Step 3 — Install the Tigera operator
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#step-4-verify-the-upgrade" class="md-nav__link">
+    Step 4 — Verify the upgrade
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#calico-values-file" class="md-nav__link">
+    Calico values file
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#post-upgrade-verification-both-cnis" class="md-nav__link">
+    Post-upgrade verification (both CNIs)
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#preventing-magnum-from-reverting-cni-changes" class="md-nav__link">
+    Preventing Magnum from reverting CNI changes
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#troubleshooting" class="md-nav__link">
+    Troubleshooting
+  </a>
+  
+    <nav class="md-nav" aria-label="Troubleshooting">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#cilium-operator-errimagepull-with-operator-generic-generic" class="md-nav__link">
+    Cilium operator ErrImagePull with "operator-generic-generic"
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#helm-cannot-adopt-existing-resources" class="md-nav__link">
+    Helm cannot adopt existing resources
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#pods-stuck-in-containercreating-after-upgrade" class="md-nav__link">
+    Pods stuck in ContainerCreating after upgrade
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#network-policies-not-enforced-after-upgrade" class="md-nav__link">
+    Network policies not enforced after upgrade
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#crd-version-conflicts" class="md-nav__link">
+    CRD version conflicts
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+            
+          
+            
+              
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../configs/" class="md-nav__link">
+        Configuration Options
+      </a>
+    </li>
+  
+
+            
+          
+            
+              
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../images/" class="md-nav__link">
+        Images
+      </a>
+    </li>
+  
+
+            
+          
+            
+              
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../labels/" class="md-nav__link">
+        Labels
+      </a>
+    </li>
+  
+
+            
+          
+        </ul>
+      </nav>
+    </li>
+  
+
+    
+      
+      
+      
+
+  
+  
+  
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+      
+      
+      
+      <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2" >
+      
+      
+      
+        <label class="md-nav__link" for="__nav_2" id="__nav_2_label" tabindex="0">
+          Administrator Guide
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_2_label" aria-expanded="false">
+        <label class="md-nav__title" for="__nav_2">
+          <span class="md-nav__icon md-icon"></span>
+          Administrator Guide
+        </label>
+        <ul class="md-nav__list" data-md-scrollfix>
+          
+            
+              
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../admin/cni-lifecycle/" class="md-nav__link">
+        CNI lifecycle management
+      </a>
+    </li>
+  
+
+            
+          
+            
+              
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../admin/intro/" class="md-nav__link">
+        Introduction
+      </a>
+    </li>
+  
+
+            
+          
+            
+              
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../admin/kubelet-serving-certificates/" class="md-nav__link">
+        Kubelet serving certificate verification
+      </a>
+    </li>
+  
+
+            
+          
+            
+              
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../admin/troubleshooting/" class="md-nav__link">
+        Troubleshooting
+      </a>
+    </li>
+  
+
+            
+          
+        </ul>
+      </nav>
+    </li>
+  
+
+    
+      
+      
+      
+
+  
+  
+  
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+      
+      
+      
+      <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3" >
+      
+      
+      
+        <label class="md-nav__link" for="__nav_3" id="__nav_3_label" tabindex="0">
+          Developer Guide
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_3_label" aria-expanded="false">
+        <label class="md-nav__title" for="__nav_3">
+          <span class="md-nav__icon md-icon"></span>
+          Developer Guide
+        </label>
+        <ul class="md-nav__list" data-md-scrollfix>
+          
+            
+              
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../developer/cluster-topology/" class="md-nav__link">
+        Cluster Topology
+      </a>
+    </li>
+  
+
+            
+          
+            
+              
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../developer/testing-and-development/" class="md-nav__link">
+        Testing & Development
+      </a>
+    </li>
+  
+
+            
+          
+            
+              
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../developer/upgrade-in-atmosphere/" class="md-nav__link">
+        Upgrading in Atmosphere environment
+      </a>
+    </li>
+  
+
+            
+          
+        </ul>
+      </nav>
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#prerequisites" class="md-nav__link">
+    Prerequisites
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#cilium-upgrade" class="md-nav__link">
+    Cilium Upgrade
+  </a>
+  
+    <nav class="md-nav" aria-label="Cilium Upgrade">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#supported-upgrade-path" class="md-nav__link">
+    Supported upgrade path
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#step-1-add-the-cilium-helm-repository" class="md-nav__link">
+    Step 1 — Add the Cilium Helm repository
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#step-2-identify-your-current-configuration" class="md-nav__link">
+    Step 2 — Identify your current configuration
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#step-3-prepare-the-values-file" class="md-nav__link">
+    Step 3 — Prepare the values file
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#step-4-pre-flight-check-recommended" class="md-nav__link">
+    Step 4 — Pre-flight check (recommended)
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#step-5-perform-the-upgrade" class="md-nav__link">
+    Step 5 — Perform the upgrade
+  </a>
+  
+    <nav class="md-nav" aria-label="Step 5 — Perform the upgrade">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#option-a-install-as-a-helm-release-recommended-for-ongoing-management" class="md-nav__link">
+    Option A — Install as a Helm release (recommended for ongoing management)
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#option-b-template-and-apply-manually" class="md-nav__link">
+    Option B — Template and apply manually
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#step-6-verify-the-upgrade" class="md-nav__link">
+    Step 6 — Verify the upgrade
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#step-7-prevent-magnum-from-reverting-the-upgrade" class="md-nav__link">
+    Step 7 — Prevent Magnum from reverting the upgrade
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#cilium-values-file" class="md-nav__link">
+    Cilium values file
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#calico-upgrade" class="md-nav__link">
+    Calico Upgrade
+  </a>
+  
+    <nav class="md-nav" aria-label="Calico Upgrade">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#supported-upgrade-path_1" class="md-nav__link">
+    Supported upgrade path
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#method-1-manifest-based-upgrade-matches-magnum-deployment-model" class="md-nav__link">
+    Method 1 — Manifest-based upgrade (matches Magnum deployment model)
+  </a>
+  
+    <nav class="md-nav" aria-label="Method 1 — Manifest-based upgrade (matches Magnum deployment model)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#step-1-identify-the-current-version" class="md-nav__link">
+    Step 1 — Identify the current version
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#step-2-download-the-target-version-manifest" class="md-nav__link">
+    Step 2 — Download the target version manifest
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#step-3-review-and-adjust-the-manifest" class="md-nav__link">
+    Step 3 — Review and adjust the manifest
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#step-4-apply-the-upgraded-manifest" class="md-nav__link">
+    Step 4 — Apply the upgraded manifest
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#step-5-verify-the-upgrade" class="md-nav__link">
+    Step 5 — Verify the upgrade
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#method-2-migrate-to-calico-operator-with-helm-recommended-for-ongoing-management" class="md-nav__link">
+    Method 2 — Migrate to Calico Operator with Helm (recommended for ongoing management)
+  </a>
+  
+    <nav class="md-nav" aria-label="Method 2 — Migrate to Calico Operator with Helm (recommended for ongoing management)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#step-1-add-the-calico-helm-repository" class="md-nav__link">
+    Step 1 — Add the Calico Helm repository
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#step-2-prepare-the-values-file" class="md-nav__link">
+    Step 2 — Prepare the values file
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#step-3-install-the-tigera-operator" class="md-nav__link">
+    Step 3 — Install the Tigera operator
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#step-4-verify-the-upgrade" class="md-nav__link">
+    Step 4 — Verify the upgrade
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#calico-values-file" class="md-nav__link">
+    Calico values file
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#post-upgrade-verification-both-cnis" class="md-nav__link">
+    Post-upgrade verification (both CNIs)
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#preventing-magnum-from-reverting-cni-changes" class="md-nav__link">
+    Preventing Magnum from reverting CNI changes
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#troubleshooting" class="md-nav__link">
+    Troubleshooting
+  </a>
+  
+    <nav class="md-nav" aria-label="Troubleshooting">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#cilium-operator-errimagepull-with-operator-generic-generic" class="md-nav__link">
+    Cilium operator ErrImagePull with "operator-generic-generic"
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#helm-cannot-adopt-existing-resources" class="md-nav__link">
+    Helm cannot adopt existing resources
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#pods-stuck-in-containercreating-after-upgrade" class="md-nav__link">
+    Pods stuck in ContainerCreating after upgrade
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#network-policies-not-enforced-after-upgrade" class="md-nav__link">
+    Network policies not enforced after upgrade
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#crd-version-conflicts" class="md-nav__link">
+    CRD version conflicts
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+<h1 id="cni-upgrade-guide">CNI Upgrade Guide</h1>
+<div class="admonition note">
+<p class="admonition-title">Automated CNI upgrades</p>
+<p>Clusters managed by <code>magnum-cluster-api</code> with
+<a href="../../admin/cni-lifecycle/">cluster-api-addon-provider-cni</a> upgrade Cilium
+and Calico automatically during <code>openstack coe cluster upgrade</code>, including
+adopting clusters originally created with legacy <code>ClusterResourceSet</code>
+manifests.  Use the manual procedures below only for clusters that are not
+managed by the CNI lifecycle controller.</p>
+</div>
+<p>This guide provides step-by-step instructions for manually upgrading the
+Container Network Interface (CNI) plugin within your Magnum-provisioned
+Kubernetes cluster. It covers both <strong>Cilium</strong> and <strong>Calico</strong> upgrade procedures.</p>
+<div class="admonition warning">
+<p class="admonition-title">Read before proceeding</p>
+<p>CNI upgrades affect pod-to-pod networking. While both Cilium and Calico
+support rolling upgrades with minimal disruption, it is strongly recommended
+to:</p>
+<ul>
+<li><strong>Test the upgrade in a non-production cluster first.</strong></li>
+<li><strong>Ensure you have a recent etcd backup</strong> (if applicable).</li>
+<li><strong>Drain and cordon nodes</strong> if you want to be extra cautious.</li>
+<li><strong>Review the upstream release notes</strong> for breaking changes specific to
+  your version jump.</li>
+</ul>
+</div>
+<h2 id="prerequisites">Prerequisites</h2>
+<p>Before starting any CNI upgrade, ensure you have the following:</p>
+<ol>
+<li><strong><code>kubectl</code> access</strong> to the target Magnum cluster with cluster-admin
+   privileges.</li>
+<li><strong>Helm v3.10+</strong> installed locally.</li>
+<li><strong>Network connectivity</strong> to pull updated container images (or a local
+   registry mirror configured via the <code>container_infra_prefix</code> label).</li>
+<li>
+<p>Verify the current CNI and version running in your cluster:</p>
+<div class="highlight"><pre><span></span><code><span class="c1"># For Cilium</span>
+kubectl<span class="w"> </span>get<span class="w"> </span>pods<span class="w"> </span>-n<span class="w"> </span>kube-system<span class="w"> </span>-l<span class="w"> </span>app.kubernetes.io/name<span class="o">=</span>cilium<span class="w"> </span>-o<span class="w"> </span>wide
+<span class="nv">cilium_pod</span><span class="o">=</span><span class="k">$(</span>kubectl<span class="w"> </span>get<span class="w"> </span>pods<span class="w"> </span>-n<span class="w"> </span>kube-system<span class="w"> </span>-l<span class="w"> </span>app.kubernetes.io/name<span class="o">=</span>cilium-agent<span class="w"> </span>-o<span class="w"> </span><span class="nv">jsonpath</span><span class="o">=</span><span class="s1">&#39;{.items[0].metadata.name}&#39;</span><span class="w"> </span><span class="m">2</span>&gt;/dev/null<span class="w"> </span><span class="o">||</span><span class="w"> </span><span class="se">\</span>
+<span class="w">             </span>kubectl<span class="w"> </span>get<span class="w"> </span>pods<span class="w"> </span>-n<span class="w"> </span>kube-system<span class="w"> </span>-l<span class="w"> </span>k8s-app<span class="o">=</span>cilium<span class="w"> </span>-o<span class="w"> </span><span class="nv">jsonpath</span><span class="o">=</span><span class="s1">&#39;{.items[0].metadata.name}&#39;</span><span class="k">)</span>
+kubectl<span class="w"> </span><span class="nb">exec</span><span class="w"> </span>-n<span class="w"> </span>kube-system<span class="w"> </span><span class="s2">&quot;</span><span class="nv">$cilium_pod</span><span class="s2">&quot;</span><span class="w"> </span>--<span class="w"> </span>cilium<span class="w"> </span>version
+
+<span class="c1"># For Calico</span>
+kubectl<span class="w"> </span>get<span class="w"> </span>pods<span class="w"> </span>-n<span class="w"> </span>kube-system<span class="w"> </span>-l<span class="w"> </span>k8s-app<span class="o">=</span>calico-node<span class="w"> </span>-o<span class="w"> </span>wide
+kubectl<span class="w"> </span>get<span class="w"> </span>pods<span class="w"> </span>-n<span class="w"> </span>kube-system<span class="w"> </span>-l<span class="w"> </span>k8s-app<span class="o">=</span>calico-node<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>-o<span class="w"> </span><span class="nv">jsonpath</span><span class="o">=</span><span class="s1">&#39;{.items[0].spec.containers[0].image}&#39;</span>
+</code></pre></div>
+</li>
+</ol>
+<hr />
+<h2 id="cilium-upgrade">Cilium Upgrade</h2>
+<p>On legacy clusters created before <code>cluster-api-addon-provider-cni</code> integration,
+Cilium was deployed via a Helm chart (vendored at version <strong>1.15.3</strong>). The
+recommended manual upgrade path is to use Helm directly against the running
+cluster.</p>
+<h3 id="supported-upgrade-path">Supported upgrade path</h3>
+<p>Cilium supports upgrading <strong>one minor version at a time</strong> (e.g. 1.15 → 1.16).
+Skipping minor versions is <strong>not</strong> supported. Always consult the
+<a href="https://docs.cilium.io/en/stable/operations/upgrade/">Cilium Upgrade Guide</a>
+for your target version.</p>
+<h3 id="step-1-add-the-cilium-helm-repository">Step 1 — Add the Cilium Helm repository</h3>
+<div class="highlight"><pre><span></span><code>helm<span class="w"> </span>repo<span class="w"> </span>add<span class="w"> </span>cilium<span class="w"> </span>https://helm.cilium.io/
+helm<span class="w"> </span>repo<span class="w"> </span>update
+</code></pre></div>
+<h3 id="step-2-identify-your-current-configuration">Step 2 — Identify your current configuration</h3>
+<p>The Magnum Cluster API driver configures Cilium with specific values. Before
+upgrading, extract the running configuration so you can preserve it:</p>
+<div class="highlight"><pre><span></span><code><span class="c1"># Get the current Helm release values (if installed as a Helm release)</span>
+helm<span class="w"> </span>get<span class="w"> </span>values<span class="w"> </span>cilium<span class="w"> </span>-n<span class="w"> </span>kube-system<span class="w"> </span>-o<span class="w"> </span>yaml<span class="w"> </span>&gt;<span class="w"> </span>cilium-current-values.yaml<span class="w"> </span><span class="m">2</span>&gt;/dev/null
+
+<span class="c1"># If Cilium was deployed via ClusterResourceSet (not a Helm release),</span>
+<span class="c1"># inspect the running DaemonSet for image tags and key settings:</span>
+kubectl<span class="w"> </span>get<span class="w"> </span>daemonset<span class="w"> </span>cilium<span class="w"> </span>-n<span class="w"> </span>kube-system<span class="w"> </span>-o<span class="w"> </span>yaml<span class="w"> </span><span class="p">|</span><span class="w"> </span>grep<span class="w"> </span><span class="s2">&quot;image:&quot;</span>
+</code></pre></div>
+<h3 id="step-3-prepare-the-values-file">Step 3 — Prepare the values file</h3>
+<p>Use the provided <a href="#cilium-values-file"><code>cilium-upgrade-values.yaml</code></a> below as a
+starting point. This file contains the settings that match how Magnum deploys
+Cilium, adjusted for the upgrade target version.</p>
+<p><strong>Review and adjust the following before applying:</strong></p>
+<table>
+<thead>
+<tr>
+<th>Parameter</th>
+<th>Description</th>
+<th>Action</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>image.tag</code></td>
+<td>Cilium agent image tag</td>
+<td>Set to your target version (e.g. <code>v1.16.19</code>)</td>
+</tr>
+<tr>
+<td><code>operator.image.tag</code></td>
+<td>Cilium operator image tag</td>
+<td>Must match the agent tag</td>
+</tr>
+<tr>
+<td><code>ipam.operator.clusterPoolIPv4PodCIDRList</code></td>
+<td>Pod CIDR</td>
+<td>Must match your cluster's pod CIDR (default: <code>10.100.0.0/16</code>)</td>
+</tr>
+<tr>
+<td><code>hubble.relay.enabled</code></td>
+<td>Hubble relay</td>
+<td>Set to <code>true</code> if you use Hubble</td>
+</tr>
+<tr>
+<td><code>hubble.ui.enabled</code></td>
+<td>Hubble UI</td>
+<td>Set to <code>true</code> if you use the Hubble UI</td>
+</tr>
+</tbody>
+</table>
+<div class="admonition note">
+<p class="admonition-title">Image registry</p>
+<p>If your cluster uses a private registry (set via the <code>container_infra_prefix</code>
+Magnum label), update the <code>image.repository</code> fields accordingly. The Magnum
+driver remaps <code>cilium/</code> to <code>cilium-</code> in the image name (e.g.,
+<code>myregistry.example.com/cilium-cilium</code>).</p>
+</div>
+<h3 id="step-4-pre-flight-check-recommended">Step 4 — Pre-flight check (recommended)</h3>
+<p>Cilium provides a pre-flight check to validate that the upgrade can proceed
+safely:</p>
+<div class="highlight"><pre><span></span><code>helm<span class="w"> </span>install<span class="w"> </span>cilium-preflight<span class="w"> </span>cilium/cilium<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--namespace<span class="w"> </span>kube-system<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--version<span class="w"> </span>&lt;TARGET_CHART_VERSION&gt;<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--set<span class="w"> </span>preflight.enabled<span class="o">=</span><span class="nb">true</span><span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--set<span class="w"> </span><span class="nv">agent</span><span class="o">=</span><span class="nb">false</span><span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--set<span class="w"> </span>operator.enabled<span class="o">=</span><span class="nb">false</span>
+</code></pre></div>
+<p>Wait for the pre-flight DaemonSet to be ready on all nodes:</p>
+<div class="highlight"><pre><span></span><code>kubectl<span class="w"> </span>rollout<span class="w"> </span>status<span class="w"> </span>daemonset/cilium-pre-flight-check<span class="w"> </span>-n<span class="w"> </span>kube-system<span class="w"> </span>--timeout<span class="o">=</span>300s
+</code></pre></div>
+<p>Then remove the pre-flight check:</p>
+<div class="highlight"><pre><span></span><code>helm<span class="w"> </span>uninstall<span class="w"> </span>cilium-preflight<span class="w"> </span>-n<span class="w"> </span>kube-system
+</code></pre></div>
+<h3 id="step-5-perform-the-upgrade">Step 5 — Perform the upgrade</h3>
+<p>On legacy clusters, Magnum deployed Cilium via a ClusterResourceSet (rendered
+<code>helm template</code> output applied as raw manifests), so it is <strong>not</strong> installed as
+a Helm release. You have two options:</p>
+<h4 id="option-a-install-as-a-helm-release-recommended-for-ongoing-management">Option A — Install as a Helm release (recommended for ongoing management)</h4>
+<p>This converts the Cilium deployment from raw manifests to a managed Helm
+release, making future upgrades simpler.</p>
+<div class="admonition important">
+<p class="admonition-title">Both labels AND annotations are required</p>
+<p>Helm requires two things to adopt existing resources: the
+<code>meta.helm.sh/release-name</code> and <code>meta.helm.sh/release-namespace</code>
+<strong>annotations</strong>, plus the <code>app.kubernetes.io/managed-by: Helm</code> <strong>label</strong>.
+You must also include <strong>Hubble</strong> resources (secrets, services) that may not
+carry a <code>cilium</code> label.</p>
+</div>
+<div class="highlight"><pre><span></span><code><span class="c1"># Step A1: Annotate AND label Cilium CRDs</span>
+kubectl<span class="w"> </span>get<span class="w"> </span>crd<span class="w"> </span>-o<span class="w"> </span>name<span class="w"> </span><span class="p">|</span><span class="w"> </span>grep<span class="w"> </span>cilium<span class="w"> </span><span class="p">|</span><span class="w"> </span>xargs<span class="w"> </span>-I<span class="w"> </span><span class="o">{}</span><span class="w"> </span>sh<span class="w"> </span>-c<span class="w"> </span><span class="s1">&#39;</span>
+<span class="s1">  kubectl annotate {} meta.helm.sh/release-name=cilium meta.helm.sh/release-namespace=kube-system --overwrite</span>
+<span class="s1">  kubectl label {} app.kubernetes.io/managed-by=Helm --overwrite</span>
+<span class="s1">&#39;</span>
+
+<span class="c1"># Step A2: Annotate AND label all namespaced Cilium resources (by label selectors)</span>
+<span class="k">for</span><span class="w"> </span>selector<span class="w"> </span><span class="k">in</span><span class="w"> </span><span class="s2">&quot;app.kubernetes.io/part-of=cilium&quot;</span><span class="w"> </span><span class="s2">&quot;k8s-app=cilium&quot;</span><span class="p">;</span><span class="w"> </span><span class="k">do</span>
+<span class="w">  </span>kubectl<span class="w"> </span>get<span class="w"> </span>all,sa,cm,secret,role,rolebinding<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>-n<span class="w"> </span>kube-system<span class="w"> </span>-l<span class="w"> </span><span class="s2">&quot;</span><span class="nv">$selector</span><span class="s2">&quot;</span><span class="w"> </span>-o<span class="w"> </span>name<span class="w"> </span><span class="m">2</span>&gt;/dev/null<span class="w"> </span><span class="p">|</span><span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>xargs<span class="w"> </span>-I<span class="w"> </span><span class="o">{}</span><span class="w"> </span>sh<span class="w"> </span>-c<span class="w"> </span><span class="s1">&#39;</span>
+<span class="s1">      kubectl annotate -n kube-system {} meta.helm.sh/release-name=cilium meta.helm.sh/release-namespace=kube-system --overwrite 2&gt;/dev/null</span>
+<span class="s1">      kubectl label -n kube-system {} app.kubernetes.io/managed-by=Helm --overwrite 2&gt;/dev/null</span>
+<span class="s1">    &#39;</span>
+<span class="k">done</span>
+
+<span class="c1"># Step A3: Annotate AND label cluster-scoped RBAC (by name, since Magnum-deployed</span>
+<span class="c1"># resources may not have Cilium label selectors)</span>
+<span class="k">for</span><span class="w"> </span>r<span class="w"> </span><span class="k">in</span><span class="w"> </span>clusterrole/cilium<span class="w"> </span>clusterrole/cilium-operator<span class="w"> </span><span class="se">\</span>
+<span class="w">         </span>clusterrolebinding/cilium<span class="w"> </span>clusterrolebinding/cilium-operator<span class="p">;</span><span class="w"> </span><span class="k">do</span>
+<span class="w">  </span>kubectl<span class="w"> </span>annotate<span class="w"> </span><span class="s2">&quot;</span><span class="nv">$r</span><span class="s2">&quot;</span><span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>meta.helm.sh/release-name<span class="o">=</span>cilium<span class="w"> </span>meta.helm.sh/release-namespace<span class="o">=</span>kube-system<span class="w"> </span>--overwrite
+<span class="w">  </span>kubectl<span class="w"> </span>label<span class="w"> </span><span class="s2">&quot;</span><span class="nv">$r</span><span class="s2">&quot;</span><span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>app.kubernetes.io/managed-by<span class="o">=</span>Helm<span class="w"> </span>--overwrite
+<span class="k">done</span>
+
+<span class="c1"># Step A4: Annotate AND label Hubble secrets and SA (not covered by Cilium labels).</span>
+<span class="c1"># Do NOT suppress errors here — if a resource is missing the Helm install will fail.</span>
+<span class="k">for</span><span class="w"> </span>r<span class="w"> </span><span class="k">in</span><span class="w"> </span>secret/cilium-ca<span class="w"> </span>secret/hubble-server-certs<span class="w"> </span>service/hubble-peer<span class="w"> </span><span class="se">\</span>
+<span class="w">         </span>serviceaccount/cilium<span class="w"> </span>serviceaccount/cilium-operator<span class="w"> </span>configmap/cilium-config<span class="p">;</span><span class="w"> </span><span class="k">do</span>
+<span class="w">  </span>kubectl<span class="w"> </span>annotate<span class="w"> </span>-n<span class="w"> </span>kube-system<span class="w"> </span><span class="s2">&quot;</span><span class="nv">$r</span><span class="s2">&quot;</span><span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>meta.helm.sh/release-name<span class="o">=</span>cilium<span class="w"> </span>meta.helm.sh/release-namespace<span class="o">=</span>kube-system<span class="w"> </span>--overwrite
+<span class="w">  </span>kubectl<span class="w"> </span>label<span class="w"> </span>-n<span class="w"> </span>kube-system<span class="w"> </span><span class="s2">&quot;</span><span class="nv">$r</span><span class="s2">&quot;</span><span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>app.kubernetes.io/managed-by<span class="o">=</span>Helm<span class="w"> </span>--overwrite
+<span class="k">done</span>
+
+<span class="c1"># Step A5: Install/upgrade using Helm with the values file</span>
+helm<span class="w"> </span>upgrade<span class="w"> </span>--install<span class="w"> </span>cilium<span class="w"> </span>cilium/cilium<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--namespace<span class="w"> </span>kube-system<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--version<span class="w"> </span>&lt;TARGET_CHART_VERSION&gt;<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--values<span class="w"> </span>cilium-upgrade-values.yaml
+</code></pre></div>
+<h4 id="option-b-template-and-apply-manually">Option B — Template and apply manually</h4>
+<p>If you prefer to keep using raw manifests (matching the Magnum deployment
+model), this is the simpler option since it does not require annotating
+existing resources:</p>
+<div class="highlight"><pre><span></span><code>helm<span class="w"> </span>template<span class="w"> </span>cilium<span class="w"> </span>cilium/cilium<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--namespace<span class="w"> </span>kube-system<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--version<span class="w"> </span>&lt;TARGET_CHART_VERSION&gt;<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--values<span class="w"> </span>cilium-upgrade-values.yaml<span class="w"> </span>&gt;<span class="w"> </span>cilium-manifests.yaml
+
+kubectl<span class="w"> </span>apply<span class="w"> </span>--server-side<span class="w"> </span>--force-conflicts<span class="w"> </span>-f<span class="w"> </span>cilium-manifests.yaml
+</code></pre></div>
+<div class="admonition note">
+<p class="admonition-title">No annotation steps needed</p>
+<p>Unlike Option A, this approach does not require adopting resources into a
+Helm release. The <code>--server-side --force-conflicts</code> flags handle ownership
+conflicts automatically. Future upgrades can be performed by regenerating
+the template with the new version and reapplying.</p>
+</div>
+<h3 id="step-6-verify-the-upgrade">Step 6 — Verify the upgrade</h3>
+<div class="highlight"><pre><span></span><code><span class="c1"># Check that all Cilium pods are running the new version</span>
+kubectl<span class="w"> </span>get<span class="w"> </span>pods<span class="w"> </span>-n<span class="w"> </span>kube-system<span class="w"> </span>-l<span class="w"> </span>app.kubernetes.io/name<span class="o">=</span>cilium<span class="w"> </span>-o<span class="w"> </span>wide
+kubectl<span class="w"> </span>get<span class="w"> </span>pods<span class="w"> </span>-n<span class="w"> </span>kube-system<span class="w"> </span>-l<span class="w"> </span>app.kubernetes.io/name<span class="o">=</span>cilium-operator<span class="w"> </span>-o<span class="w"> </span>wide
+
+<span class="c1"># Verify connectivity</span>
+<span class="nv">cilium_pod</span><span class="o">=</span><span class="k">$(</span>kubectl<span class="w"> </span>get<span class="w"> </span>pods<span class="w"> </span>-n<span class="w"> </span>kube-system<span class="w"> </span>-l<span class="w"> </span>app.kubernetes.io/name<span class="o">=</span>cilium-agent<span class="w"> </span>-o<span class="w"> </span><span class="nv">jsonpath</span><span class="o">=</span><span class="s1">&#39;{.items[0].metadata.name}&#39;</span><span class="w"> </span><span class="m">2</span>&gt;/dev/null<span class="w"> </span><span class="o">||</span><span class="w"> </span><span class="se">\</span>
+<span class="w">             </span>kubectl<span class="w"> </span>get<span class="w"> </span>pods<span class="w"> </span>-n<span class="w"> </span>kube-system<span class="w"> </span>-l<span class="w"> </span>k8s-app<span class="o">=</span>cilium<span class="w"> </span>-o<span class="w"> </span><span class="nv">jsonpath</span><span class="o">=</span><span class="s1">&#39;{.items[0].metadata.name}&#39;</span><span class="k">)</span>
+kubectl<span class="w"> </span><span class="nb">exec</span><span class="w"> </span>-n<span class="w"> </span>kube-system<span class="w"> </span><span class="s2">&quot;</span><span class="nv">$cilium_pod</span><span class="s2">&quot;</span><span class="w"> </span>--<span class="w"> </span>cilium<span class="w"> </span>status
+kubectl<span class="w"> </span><span class="nb">exec</span><span class="w"> </span>-n<span class="w"> </span>kube-system<span class="w"> </span><span class="s2">&quot;</span><span class="nv">$cilium_pod</span><span class="s2">&quot;</span><span class="w"> </span>--<span class="w"> </span>cilium<span class="w"> </span>version
+
+<span class="c1"># Run a connectivity test (optional but recommended)</span>
+kubectl<span class="w"> </span><span class="nb">exec</span><span class="w"> </span>-n<span class="w"> </span>kube-system<span class="w"> </span><span class="s2">&quot;</span><span class="nv">$cilium_pod</span><span class="s2">&quot;</span><span class="w"> </span>--<span class="w"> </span>cilium<span class="w"> </span>connectivity<span class="w"> </span><span class="nb">test</span><span class="w"> </span><span class="m">2</span>&gt;/dev/null<span class="w"> </span><span class="o">||</span><span class="w"> </span><span class="se">\</span>
+<span class="w">  </span><span class="nb">echo</span><span class="w"> </span><span class="s2">&quot;Use &#39;cilium-cli connectivity test&#39; if you have cilium-cli installed&quot;</span>
+</code></pre></div>
+<h3 id="step-7-prevent-magnum-from-reverting-the-upgrade">Step 7 — Prevent Magnum from reverting the upgrade</h3>
+<div class="admonition important">
+<p class="admonition-title">Important</p>
+<p>Legacy Magnum Cluster API clusters deployed Cilium via a <strong>ClusterResourceSet</strong>
+with <code>ApplyOnce</code> strategy. This means the CNI manifests were applied only
+at cluster creation and are <strong>not</strong> reapplied during subsequent cluster
+updates or reconciliations. However, to avoid any risk of version mismatch
+in the future:</p>
+<ol>
+<li><strong>Coordinate with your platform operator</strong> to update the <code>cilium_tag</code>
+   label in the cluster template to match your upgraded version.</li>
+<li><strong>Do not run <code>openstack coe cluster update</code></strong> on CNI-related labels
+   unless the platform operator has already updated <code>cilium_tag</code> to your
+   target version.</li>
+<li>
+<p>If you adopted Cilium as a Helm release (Option A), Helm's ownership
+   annotations protect against overwrites. If a conflict does occur,
+   delete the legacy ClusterResourceSet from the management cluster:</p>
+<div class="highlight"><pre><span></span><code><span class="c1"># Find and delete the legacy CRS (named after the cluster UUID)</span>
+kubectl<span class="w"> </span>get<span class="w"> </span>clusterresourceset<span class="w"> </span>-n<span class="w"> </span>magnum-system
+kubectl<span class="w"> </span>delete<span class="w"> </span>clusterresourceset<span class="w"> </span>&lt;cluster-uuid&gt;<span class="w"> </span>-n<span class="w"> </span>magnum-system
+</code></pre></div>
+</li>
+</ol>
+</div>
+<hr />
+<h3 id="cilium-values-file">Cilium values file</h3>
+<p>Download <a href="../cilium-upgrade-values.yaml"><code>cilium-upgrade-values.yaml</code></a> and adjust
+for your environment. The file contains all the Magnum-compatible defaults with
+clear comments indicating which values you must change for your target version
+and cluster configuration.</p>
+<hr />
+<h2 id="calico-upgrade">Calico Upgrade</h2>
+<p>On legacy clusters created before <code>cluster-api-addon-provider-cni</code> integration,
+Calico was deployed via raw upstream manifests (not a Helm chart). The
+recommended manual upgrade approach is to use the <strong>Calico Operator with Helm</strong>,
+which provides a cleaner upgrade path than raw manifests.</p>
+<h3 id="supported-upgrade-path_1">Supported upgrade path</h3>
+<p>Calico supports upgrading <strong>across minor versions</strong> within the v3.x series, but
+always review the
+<a href="https://docs.tigera.io/calico/latest/release-notes/">Calico Release Notes</a>
+for your target version. Major version jumps (e.g., v3.28 → v3.31) are
+generally supported but should be tested first.</p>
+<h3 id="method-1-manifest-based-upgrade-matches-magnum-deployment-model">Method 1 — Manifest-based upgrade (matches Magnum deployment model)</h3>
+<p>This method replaces the existing Calico manifests with the new version,
+matching how Magnum originally deployed Calico.</p>
+<h4 id="step-1-identify-the-current-version">Step 1 — Identify the current version</h4>
+<div class="highlight"><pre><span></span><code>kubectl<span class="w"> </span>get<span class="w"> </span>pods<span class="w"> </span>-n<span class="w"> </span>kube-system<span class="w"> </span>-l<span class="w"> </span>k8s-app<span class="o">=</span>calico-node<span class="w"> </span>-o<span class="w"> </span><span class="nv">jsonpath</span><span class="o">=</span><span class="s1">&#39;{.items[0].spec.containers[0].image}&#39;</span>
+</code></pre></div>
+<h4 id="step-2-download-the-target-version-manifest">Step 2 — Download the target version manifest</h4>
+<div class="highlight"><pre><span></span><code><span class="nv">TARGET_VERSION</span><span class="o">=</span><span class="s2">&quot;v3.31.3&quot;</span><span class="w">  </span><span class="c1"># Change to your target version</span>
+curl<span class="w"> </span>-LO<span class="w"> </span><span class="s2">&quot;https://raw.githubusercontent.com/projectcalico/calico/</span><span class="si">${</span><span class="nv">TARGET_VERSION</span><span class="si">}</span><span class="s2">/manifests/calico.yaml&quot;</span>
+</code></pre></div>
+<h4 id="step-3-review-and-adjust-the-manifest">Step 3 — Review and adjust the manifest</h4>
+<p>Before applying, verify that the pod CIDR in the manifest matches your cluster
+configuration. The Magnum default is <code>10.100.0.0/16</code>:</p>
+<div class="highlight"><pre><span></span><code><span class="c1"># Check the CALICO_IPV4POOL_CIDR value in the downloaded manifest</span>
+grep<span class="w"> </span>-A2<span class="w"> </span><span class="s2">&quot;CALICO_IPV4POOL_CIDR&quot;</span><span class="w"> </span>calico.yaml
+</code></pre></div>
+<p>If the CIDR needs to be changed (it should match your cluster's
+<code>calico_ipv4pool</code> label):</p>
+<div class="highlight"><pre><span></span><code><span class="c1"># Check your cluster&#39;s current pod CIDR</span>
+kubectl<span class="w"> </span>get<span class="w"> </span>ippool<span class="w"> </span>-o<span class="w"> </span>yaml<span class="w"> </span><span class="m">2</span>&gt;/dev/null<span class="w"> </span><span class="o">||</span><span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>kubectl<span class="w"> </span>get<span class="w"> </span>ippools.crd.projectcalico.org<span class="w"> </span>-o<span class="w"> </span>yaml<span class="w"> </span><span class="m">2</span>&gt;/dev/null<span class="w"> </span><span class="o">||</span><span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>kubectl<span class="w"> </span>get<span class="w"> </span>cm<span class="w"> </span>-n<span class="w"> </span>kube-system<span class="w"> </span>calico-config<span class="w"> </span>-o<span class="w"> </span>yaml<span class="w"> </span><span class="p">|</span><span class="w"> </span>grep<span class="w"> </span>-i<span class="w"> </span>cidr
+</code></pre></div>
+<div class="admonition note">
+<p class="admonition-title">Pod CIDR auto-detection</p>
+<p>Recent Calico manifests (v3.28+) have the <code>CALICO_IPV4POOL_CIDR</code> variable
+<strong>commented out</strong> by default. In this case, Calico auto-detects the CIDR
+from the existing IPPool resources. If upgrading from Magnum's default
+configuration, auto-detection works correctly — you typically do <strong>not</strong>
+need to uncomment or set this variable.</p>
+</div>
+<p>Edit the manifest to ensure <code>CALICO_IPV4POOL_CIDR</code> matches your pod CIDR
+if it is uncommented.</p>
+<h4 id="step-4-apply-the-upgraded-manifest">Step 4 — Apply the upgraded manifest</h4>
+<div class="admonition important">
+<p class="admonition-title">Use <code>--server-side --force-conflicts</code></p>
+<p>The Calico manifest will conflict with field managers on existing resources.
+You <strong>must</strong> use server-side apply with <code>--force-conflicts</code> to avoid errors.</p>
+</div>
+<div class="highlight"><pre><span></span><code>kubectl<span class="w"> </span>apply<span class="w"> </span>--server-side<span class="w"> </span>--force-conflicts<span class="w"> </span>-f<span class="w"> </span>calico.yaml
+</code></pre></div>
+<h4 id="step-5-verify-the-upgrade">Step 5 — Verify the upgrade</h4>
+<div class="highlight"><pre><span></span><code><span class="c1"># Watch the rollout</span>
+kubectl<span class="w"> </span>rollout<span class="w"> </span>status<span class="w"> </span>daemonset/calico-node<span class="w"> </span>-n<span class="w"> </span>kube-system<span class="w"> </span>--timeout<span class="o">=</span>300s
+kubectl<span class="w"> </span>rollout<span class="w"> </span>status<span class="w"> </span>deployment/calico-kube-controllers<span class="w"> </span>-n<span class="w"> </span>kube-system<span class="w"> </span>--timeout<span class="o">=</span>300s
+
+<span class="c1"># Verify the new version</span>
+kubectl<span class="w"> </span>get<span class="w"> </span>pods<span class="w"> </span>-n<span class="w"> </span>kube-system<span class="w"> </span>-l<span class="w"> </span>k8s-app<span class="o">=</span>calico-node<span class="w"> </span>-o<span class="w"> </span><span class="nv">jsonpath</span><span class="o">=</span><span class="s1">&#39;{range .items[*]}{.metadata.name}{&quot;\t&quot;}{.spec.containers[0].image}{&quot;\n&quot;}{end}&#39;</span>
+</code></pre></div>
+<hr />
+<h3 id="method-2-migrate-to-calico-operator-with-helm-recommended-for-ongoing-management">Method 2 — Migrate to Calico Operator with Helm (recommended for ongoing management)</h3>
+<p>The Calico Operator provides a more robust lifecycle management experience.
+This method migrates from the raw-manifest deployment to an operator-managed
+deployment.</p>
+<div class="admonition warning">
+<p class="admonition-title">Warning</p>
+<p>Migrating from manifest-based Calico to the operator is a more involved
+process. See the
+<a href="https://docs.tigera.io/calico/latest/operations/operator-migration">Tigera operator migration guide</a>
+for full details. The steps below provide a simplified workflow.</p>
+</div>
+<div class="admonition note">
+<p class="admonition-title">Namespace migration</p>
+<p>After installing the Tigera operator, Calico pods are automatically
+migrated from <code>kube-system</code> to the <code>calico-system</code> namespace. The
+operator handles this migration transparently — do not manually delete
+pods in <code>kube-system</code> during the process.</p>
+</div>
+<div class="admonition info">
+<p class="admonition-title">Version jump support</p>
+<p>Although the Tigera documentation states that operator migration is
+only supported from a matching manifest version, testing has confirmed
+that migrating directly from older versions (e.g., v3.27.4 → v3.31.4)
+works successfully. The operator auto-detects existing settings and
+performs the upgrade as part of the migration.</p>
+</div>
+<h4 id="step-1-add-the-calico-helm-repository">Step 1 — Add the Calico Helm repository</h4>
+<div class="highlight"><pre><span></span><code>helm<span class="w"> </span>repo<span class="w"> </span>add<span class="w"> </span>projectcalico<span class="w"> </span>https://docs.tigera.io/calico/charts
+helm<span class="w"> </span>repo<span class="w"> </span>update
+</code></pre></div>
+<h4 id="step-2-prepare-the-values-file">Step 2 — Prepare the values file</h4>
+<p>Use the provided <a href="#calico-values-file"><code>calico-upgrade-values.yaml</code></a> file as a
+starting point. Review and adjust the settings for your environment.</p>
+<h4 id="step-3-install-the-tigera-operator">Step 3 — Install the Tigera operator</h4>
+<div class="highlight"><pre><span></span><code>helm<span class="w"> </span>upgrade<span class="w"> </span>--install<span class="w"> </span>calico<span class="w"> </span>projectcalico/tigera-operator<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--namespace<span class="w"> </span>tigera-operator<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--create-namespace<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--version<span class="w"> </span>&lt;TARGET_CHART_VERSION&gt;<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--values<span class="w"> </span>calico-upgrade-values.yaml
+</code></pre></div>
+<h4 id="step-4-verify-the-upgrade">Step 4 — Verify the upgrade</h4>
+<p>The migration typically takes 3–5 minutes. During this time the operator
+rolling-updates calico-node pods and moves them from <code>kube-system</code> to
+<code>calico-system</code>.</p>
+<div class="highlight"><pre><span></span><code><span class="c1"># Check operator status — all components should show AVAILABLE=True</span>
+kubectl<span class="w"> </span>get<span class="w"> </span>tigerastatus
+
+<span class="c1"># Verify calico-node pods are running in calico-system (not kube-system)</span>
+kubectl<span class="w"> </span>get<span class="w"> </span>pods<span class="w"> </span>-n<span class="w"> </span>calico-system<span class="w"> </span>-l<span class="w"> </span>k8s-app<span class="o">=</span>calico-node<span class="w"> </span>-o<span class="w"> </span>wide
+kubectl<span class="w"> </span>get<span class="w"> </span>pods<span class="w"> </span>-n<span class="w"> </span>calico-system<span class="w"> </span>-l<span class="w"> </span>k8s-app<span class="o">=</span>calico-kube-controllers<span class="w"> </span>-o<span class="w"> </span>wide
+
+<span class="c1"># Confirm kube-system calico pods have been cleaned up</span>
+kubectl<span class="w"> </span>get<span class="w"> </span>pods<span class="w"> </span>-n<span class="w"> </span>kube-system<span class="w"> </span>-l<span class="w"> </span>k8s-app<span class="o">=</span>calico-node<span class="w"> </span><span class="m">2</span>&gt;<span class="p">&amp;</span><span class="m">1</span>
+
+<span class="c1"># Check version</span>
+kubectl<span class="w"> </span><span class="nb">exec</span><span class="w"> </span>-n<span class="w"> </span>calico-system<span class="w"> </span>daemonset/calico-node<span class="w"> </span>--<span class="w"> </span>calico-node<span class="w"> </span>-v<span class="w"> </span><span class="m">2</span>&gt;/dev/null<span class="w"> </span><span class="p">|</span><span class="w"> </span>head<span class="w"> </span>-1
+</code></pre></div>
+<div class="admonition note">
+<p class="admonition-title">Expected warnings during migration</p>
+<p>You may see operator log messages such as "Cannot update an IP pool not
+owned by the operator" during migration. These are expected and resolve
+automatically as the operator takes ownership of existing resources.</p>
+</div>
+<hr />
+<h3 id="calico-values-file">Calico values file</h3>
+<p>For the <strong>manifest-based upgrade</strong> (Method 1), no Helm values file is needed —
+you apply the upstream manifest directly.</p>
+<p>For the <strong>Helm-based migration</strong> (Method 2), download
+<a href="../calico-upgrade-values.yaml"><code>calico-upgrade-values.yaml</code></a> and adjust for your
+environment. The file contains the Tigera Operator configuration with
+Magnum-compatible defaults.</p>
+<hr />
+<h2 id="post-upgrade-verification-both-cnis">Post-upgrade verification (both CNIs)</h2>
+<p>After upgrading either CNI, verify end-to-end cluster networking:</p>
+<div class="highlight"><pre><span></span><code><span class="c1"># 1. Create a test namespace</span>
+kubectl<span class="w"> </span>create<span class="w"> </span>namespace<span class="w"> </span>cni-upgrade-test
+
+<span class="c1"># 2. Deploy two test pods</span>
+kubectl<span class="w"> </span>run<span class="w"> </span>test-server<span class="w"> </span>--image<span class="o">=</span>nginx<span class="w"> </span>--namespace<span class="o">=</span>cni-upgrade-test<span class="w"> </span>--labels<span class="o">=</span><span class="s2">&quot;app=test-server&quot;</span>
+kubectl<span class="w"> </span>run<span class="w"> </span>test-client<span class="w"> </span>--image<span class="o">=</span>busybox<span class="w"> </span>--namespace<span class="o">=</span>cni-upgrade-test<span class="w"> </span>--command<span class="w"> </span>--<span class="w"> </span>sleep<span class="w"> </span><span class="m">3600</span>
+
+<span class="c1"># 3. Wait for pods to be ready</span>
+kubectl<span class="w"> </span><span class="nb">wait</span><span class="w"> </span>--for<span class="o">=</span><span class="nv">condition</span><span class="o">=</span>Ready<span class="w"> </span>pod/test-server<span class="w"> </span>-n<span class="w"> </span>cni-upgrade-test<span class="w"> </span>--timeout<span class="o">=</span>120s
+kubectl<span class="w"> </span><span class="nb">wait</span><span class="w"> </span>--for<span class="o">=</span><span class="nv">condition</span><span class="o">=</span>Ready<span class="w"> </span>pod/test-client<span class="w"> </span>-n<span class="w"> </span>cni-upgrade-test<span class="w"> </span>--timeout<span class="o">=</span>120s
+
+<span class="c1"># 4. Expose the server</span>
+kubectl<span class="w"> </span>expose<span class="w"> </span>pod<span class="w"> </span>test-server<span class="w"> </span>--port<span class="o">=</span><span class="m">80</span><span class="w"> </span>--namespace<span class="o">=</span>cni-upgrade-test
+
+<span class="c1"># 5. Wait for endpoints to propagate</span>
+sleep<span class="w"> </span><span class="m">10</span>
+
+<span class="c1"># 6. Test pod-to-pod connectivity via service DNS</span>
+kubectl<span class="w"> </span><span class="nb">exec</span><span class="w"> </span>-n<span class="w"> </span>cni-upgrade-test<span class="w"> </span>test-client<span class="w"> </span>--<span class="w"> </span>wget<span class="w"> </span>-qO-<span class="w"> </span>--timeout<span class="o">=</span><span class="m">10</span><span class="w"> </span>http://test-server.cni-upgrade-test.svc.cluster.local
+
+<span class="c1"># 7. Clean up</span>
+kubectl<span class="w"> </span>delete<span class="w"> </span>namespace<span class="w"> </span>cni-upgrade-test
+</code></pre></div>
+<h2 id="preventing-magnum-from-reverting-cni-changes">Preventing Magnum from reverting CNI changes</h2>
+<div class="admonition important">
+<p class="admonition-title">Important</p>
+<p>Legacy Magnum Cluster API clusters deployed CNI via a <strong>ClusterResourceSet</strong>
+with <code>ApplyOnce</code> strategy, meaning the CNI manifests were applied only at
+cluster creation and are <strong>not</strong> automatically reapplied during updates or
+reconciliations. Your manually upgraded CNI will not be overwritten by
+normal cluster operations.</p>
+<p>However, to keep the cluster metadata consistent:</p>
+<ol>
+<li>Coordinate with your platform operator to update the default CNI version
+   in the Magnum cluster template or cluster labels (<code>cilium_tag</code> / <code>calico_tag</code>).</li>
+<li>Avoid running <code>openstack coe cluster update</code> on CNI-related labels
+   unless the operator has already updated the CNI version.</li>
+<li>
+<p>If a conflict does occur (e.g. due to a future behavior change), you
+   can delete the legacy ClusterResourceSet from the management cluster
+   to stop it from competing with your upgraded CNI:</p>
+<div class="highlight"><pre><span></span><code>kubectl<span class="w"> </span>get<span class="w"> </span>clusterresourceset<span class="w"> </span>-n<span class="w"> </span>magnum-system
+kubectl<span class="w"> </span>delete<span class="w"> </span>clusterresourceset<span class="w"> </span>&lt;cluster-uuid&gt;<span class="w"> </span>-n<span class="w"> </span>magnum-system
+</code></pre></div>
+</li>
+</ol>
+</div>
+<h2 id="troubleshooting">Troubleshooting</h2>
+<h3 id="cilium-operator-errimagepull-with-operator-generic-generic">Cilium operator <code>ErrImagePull</code> with "operator-generic-generic"</h3>
+<p>If the operator pod shows <code>ErrImagePull</code> with an image name like
+<code>quay.io/cilium/operator-generic-generic</code>, the <code>operator.image.repository</code>
+value is incorrect. The Cilium Helm chart automatically appends the platform
+suffix (e.g., <code>-generic</code>) to the operator image name. Set:</p>
+<div class="highlight"><pre><span></span><code><span class="nt">operator</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">image</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">repository</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">quay.io/cilium/operator</span><span class="w">  </span><span class="c1"># NOT &quot;operator-generic&quot;</span>
+</code></pre></div>
+<h3 id="helm-cannot-adopt-existing-resources">Helm cannot adopt existing resources</h3>
+<p>If <code>helm upgrade --install</code> fails with "invalid ownership metadata", you need
+to add <strong>both</strong> annotations and labels to all existing Cilium and Hubble
+resources:</p>
+<div class="highlight"><pre><span></span><code><span class="c1"># Required annotation</span>
+meta.helm.sh/release-name<span class="o">=</span>cilium
+meta.helm.sh/release-namespace<span class="o">=</span>kube-system
+<span class="c1"># Required label</span>
+app.kubernetes.io/managed-by<span class="o">=</span>Helm
+</code></pre></div>
+<p>Don't forget resources like <code>secret/cilium-ca</code>, <code>secret/hubble-server-certs</code>,
+and <code>service/hubble-peer</code> which may not match <code>cilium</code> label selectors.</p>
+<h3 id="pods-stuck-in-containercreating-after-upgrade">Pods stuck in <code>ContainerCreating</code> after upgrade</h3>
+<p>This usually indicates the CNI binary or configuration on the node is not ready.</p>
+<div class="highlight"><pre><span></span><code><span class="c1"># Check CNI pod logs</span>
+kubectl<span class="w"> </span>logs<span class="w"> </span>-n<span class="w"> </span>kube-system<span class="w"> </span>-l<span class="w"> </span>k8s-app<span class="o">=</span>cilium<span class="w"> </span>--tail<span class="o">=</span><span class="m">50</span><span class="w">  </span><span class="c1"># For Cilium</span>
+kubectl<span class="w"> </span>logs<span class="w"> </span>-n<span class="w"> </span>kube-system<span class="w"> </span>-l<span class="w"> </span>k8s-app<span class="o">=</span>calico-node<span class="w"> </span>--tail<span class="o">=</span><span class="m">50</span><span class="w">  </span><span class="c1"># For Calico (Method 1)</span>
+kubectl<span class="w"> </span>logs<span class="w"> </span>-n<span class="w"> </span>calico-system<span class="w"> </span>-l<span class="w"> </span>k8s-app<span class="o">=</span>calico-node<span class="w"> </span>--tail<span class="o">=</span><span class="m">50</span><span class="w">  </span><span class="c1"># For Calico (Method 2 / operator)</span>
+
+<span class="c1"># Check node conditions</span>
+kubectl<span class="w"> </span>get<span class="w"> </span>nodes<span class="w"> </span>-o<span class="w"> </span>wide
+kubectl<span class="w"> </span>describe<span class="w"> </span>node<span class="w"> </span>&lt;node-name&gt;<span class="w"> </span><span class="p">|</span><span class="w"> </span>grep<span class="w"> </span>-A5<span class="w"> </span><span class="s2">&quot;Conditions&quot;</span>
+</code></pre></div>
+<h3 id="network-policies-not-enforced-after-upgrade">Network policies not enforced after upgrade</h3>
+<div class="highlight"><pre><span></span><code><span class="c1"># For Cilium - check policy enforcement</span>
+kubectl<span class="w"> </span><span class="nb">exec</span><span class="w"> </span>-n<span class="w"> </span>kube-system<span class="w"> </span>-l<span class="w"> </span>k8s-app<span class="o">=</span>cilium<span class="w"> </span>--<span class="w"> </span>cilium<span class="w"> </span>policy<span class="w"> </span>get
+
+<span class="c1"># For Calico - check Felix status (use calico-system if using the operator)</span>
+kubectl<span class="w"> </span><span class="nb">exec</span><span class="w"> </span>-n<span class="w"> </span>kube-system<span class="w"> </span>-l<span class="w"> </span>k8s-app<span class="o">=</span>calico-node<span class="w"> </span>--<span class="w"> </span>calico-node<span class="w"> </span>-felix-live
+kubectl<span class="w"> </span><span class="nb">exec</span><span class="w"> </span>-n<span class="w"> </span>calico-system<span class="w"> </span>-l<span class="w"> </span>k8s-app<span class="o">=</span>calico-node<span class="w"> </span>--<span class="w"> </span>calico-node<span class="w"> </span>-felix-live<span class="w"> </span><span class="m">2</span>&gt;/dev/null
+</code></pre></div>
+<h3 id="crd-version-conflicts">CRD version conflicts</h3>
+<p>If you see errors about CRD versions, you may need to update CRDs separately
+before upgrading:</p>
+<div class="highlight"><pre><span></span><code><span class="c1"># For Cilium</span>
+helm<span class="w"> </span>template<span class="w"> </span>cilium<span class="w"> </span>cilium/cilium<span class="w"> </span>--version<span class="w"> </span>&lt;TARGET_VERSION&gt;<span class="w"> </span>--set<span class="w"> </span>preflight.enabled<span class="o">=</span><span class="nb">true</span><span class="w"> </span><span class="p">|</span><span class="w"> </span>kubectl<span class="w"> </span>apply<span class="w"> </span>-f<span class="w"> </span>-
+
+<span class="c1"># For Calico (manifest method)</span>
+kubectl<span class="w"> </span>apply<span class="w"> </span>-f<span class="w"> </span>https://raw.githubusercontent.com/projectcalico/calico/&lt;TARGET_VERSION&gt;/manifests/crds.yaml
+</code></pre></div>
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+  <script>var tabs=__md_get("__tabs");if(Array.isArray(tabs))e:for(var set of document.querySelectorAll(".tabbed-set")){var tab,labels=set.querySelector(".tabbed-labels");for(tab of tabs)for(var label of labels.getElementsByTagName("label"))if(label.innerText.trim()===tab){var input=document.getElementById(label.htmlFor);input.checked=!0;continue e}}</script>
+
+        </div>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+    <div class="md-copyright__highlight">
+      Cluster API driver for Magnum is a community effort led by <a href="https://vexxhost.com">VEXXHOST, Inc.</a>
+    </div>
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    <script id="__config" type="application/json">{"base": "../..", "features": ["content.tabs.link", "navigation.tracking"], "search": "../../assets/javascripts/workers/search.208ed371.min.js", "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}}</script>
+    
+    
+      <script src="../../assets/javascripts/bundle.b4d07000.min.js"></script>
+      
+    
+  </body>
+</html>

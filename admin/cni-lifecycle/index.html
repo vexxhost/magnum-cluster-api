@@ -1,0 +1,703 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+      
+      
+      
+        <link rel="prev" href="../../user/labels/">
+      
+      
+        <link rel="next" href="../intro/">
+      
+      <link rel="icon" href="../../assets/images/favicon.png">
+      <meta name="generator" content="mkdocs-1.4.3, mkdocs-material-9.1.15">
+    
+    
+      
+        <title>CNI lifecycle management - Cluster API driver for Magnum</title>
+      
+    
+    
+      <link rel="stylesheet" href="../../assets/stylesheets/main.26e3688c.min.css">
+      
+      
+
+    
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
+      
+    
+    
+    <script>__md_scope=new URL("../..",location),__md_hash=e=>[...e].reduce((e,_)=>(e<<5)-e+_.charCodeAt(0),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+    
+  </head>
+  
+  
+    <body dir="ltr">
+  
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&"object"==typeof palette.color)for(var key of Object.keys(palette.color))document.body.setAttribute("data-md-color-"+key,palette.color[key])</script>
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#cni-lifecycle-management" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+    
+      
+
+  
+
+<header class="md-header md-header--shadow" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href="../.." title="Cluster API driver for Magnum" class="md-header__button md-logo" aria-label="Cluster API driver for Magnum" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54Z"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3V6m0 5h18v2H3v-2m0 5h18v2H3v-2Z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            Cluster API driver for Magnum
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              CNI lifecycle management
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+    
+    
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+<nav class="md-nav md-nav--primary" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href="../.." title="Cluster API driver for Magnum" class="md-nav__button md-logo" aria-label="Cluster API driver for Magnum" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54Z"/></svg>
+
+    </a>
+    Cluster API driver for Magnum
+  </label>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+      
+
+  
+  
+  
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+      
+      
+      
+      <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_1" >
+      
+      
+      
+        <label class="md-nav__link" for="__nav_1" id="__nav_1_label" tabindex="0">
+          User Guide
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_1_label" aria-expanded="false">
+        <label class="md-nav__title" for="__nav_1">
+          <span class="md-nav__icon md-icon"></span>
+          User Guide
+        </label>
+        <ul class="md-nav__list" data-md-scrollfix>
+          
+            
+              
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user/getting-started/" class="md-nav__link">
+        Getting Started
+      </a>
+    </li>
+  
+
+            
+          
+            
+              
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user/cni-upgrades/" class="md-nav__link">
+        CNI Upgrade Guide
+      </a>
+    </li>
+  
+
+            
+          
+            
+              
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user/configs/" class="md-nav__link">
+        Configuration Options
+      </a>
+    </li>
+  
+
+            
+          
+            
+              
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user/images/" class="md-nav__link">
+        Images
+      </a>
+    </li>
+  
+
+            
+          
+            
+              
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user/labels/" class="md-nav__link">
+        Labels
+      </a>
+    </li>
+  
+
+            
+          
+        </ul>
+      </nav>
+    </li>
+  
+
+    
+      
+      
+      
+
+  
+  
+    
+  
+  
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--nested">
+      
+      
+      
+      
+      <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2" checked>
+      
+      
+      
+        <label class="md-nav__link" for="__nav_2" id="__nav_2_label" tabindex="0">
+          Administrator Guide
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_2_label" aria-expanded="true">
+        <label class="md-nav__title" for="__nav_2">
+          <span class="md-nav__icon md-icon"></span>
+          Administrator Guide
+        </label>
+        <ul class="md-nav__list" data-md-scrollfix>
+          
+            
+              
+  
+  
+    
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          CNI lifecycle management
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        CNI lifecycle management
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#requirements" class="md-nav__link">
+    Requirements
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#what-the-driver-does" class="md-nav__link">
+    What the driver does
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#adopting-existing-clusters" class="md-nav__link">
+    Adopting existing clusters
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#private-registries-and-chart-mirrors" class="md-nav__link">
+    Private registries and chart mirrors
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#troubleshooting" class="md-nav__link">
+    Troubleshooting
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+            
+          
+            
+              
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../intro/" class="md-nav__link">
+        Introduction
+      </a>
+    </li>
+  
+
+            
+          
+            
+              
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../kubelet-serving-certificates/" class="md-nav__link">
+        Kubelet serving certificate verification
+      </a>
+    </li>
+  
+
+            
+          
+            
+              
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../troubleshooting/" class="md-nav__link">
+        Troubleshooting
+      </a>
+    </li>
+  
+
+            
+          
+        </ul>
+      </nav>
+    </li>
+  
+
+    
+      
+      
+      
+
+  
+  
+  
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+      
+      
+      
+      <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3" >
+      
+      
+      
+        <label class="md-nav__link" for="__nav_3" id="__nav_3_label" tabindex="0">
+          Developer Guide
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_3_label" aria-expanded="false">
+        <label class="md-nav__title" for="__nav_3">
+          <span class="md-nav__icon md-icon"></span>
+          Developer Guide
+        </label>
+        <ul class="md-nav__list" data-md-scrollfix>
+          
+            
+              
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../developer/cluster-topology/" class="md-nav__link">
+        Cluster Topology
+      </a>
+    </li>
+  
+
+            
+          
+            
+              
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../developer/testing-and-development/" class="md-nav__link">
+        Testing & Development
+      </a>
+    </li>
+  
+
+            
+          
+            
+              
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../developer/upgrade-in-atmosphere/" class="md-nav__link">
+        Upgrading in Atmosphere environment
+      </a>
+    </li>
+  
+
+            
+          
+        </ul>
+      </nav>
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#requirements" class="md-nav__link">
+    Requirements
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#what-the-driver-does" class="md-nav__link">
+    What the driver does
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#adopting-existing-clusters" class="md-nav__link">
+    Adopting existing clusters
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#private-registries-and-chart-mirrors" class="md-nav__link">
+    Private registries and chart mirrors
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#troubleshooting" class="md-nav__link">
+    Troubleshooting
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+<h1 id="cni-lifecycle-management">CNI lifecycle management</h1>
+<p>The Cluster API driver delegates CNI installation, adoption, and upgrades to
+<a href="https://github.com/vexxhost/cluster-api-addon-provider-cni">cluster-api-addon-provider-cni</a>, which runs next to Cluster API
+in the management cluster.  For every Magnum cluster, the driver creates and
+reconciles a <code>ClusterCNI</code> (<code>cni.vexxhost.com/v1alpha1</code>) custom resource named
+after the cluster's <code>stack_id</code>, and reads its status back into Magnum.</p>
+<h2 id="requirements">Requirements</h2>
+<p>Before creating or upgrading clusters with this release, install the following
+components on the management cluster:</p>
+<ol>
+<li><strong>Cluster API v1.12 or later</strong> with the <code>RuntimeSDK</code> feature gate enabled
+   (<code>EXP_RUNTIME_SDK=true</code>) for upgrade sequencing hooks.</li>
+<li><strong>Cluster API Add-on Provider for Helm (CAAPH)</strong> v0.6.2 or later
+   (<code>clusterctl init --addon helm</code>).</li>
+<li><strong><a href="https://github.com/vexxhost/cluster-api-addon-provider-cni">cluster-api-addon-provider-cni</a></strong> v0.1.1 or later
+   (<code>clusterctl init --addon cni</code>) and its <code>ExtensionConfig</code>
+   (<code>extensionconfig.yaml</code>).</li>
+<li><strong>RBAC for <code>magnum-conductor</code>:</strong> ensure the service account used by
+   <code>magnum-conductor</code> has <code>get</code>, <code>create</code>, <code>patch</code>, and <code>delete</code> permissions
+   on <code>clustercnis</code> in API group <code>cni.vexxhost.com</code> within the <code>magnum-system</code>
+   namespace.</li>
+</ol>
+<p>See the <a href="https://github.com/vexxhost/cluster-api-addon-provider-cni#installing">provider README</a> for the <code>clusterctl.yaml</code> snippet and
+installation commands.</p>
+<h2 id="what-the-driver-does">What the driver does</h2>
+<ul>
+<li><strong>Cluster creation:</strong> creates a <code>ClusterCNI</code> matching <code>network_driver</code>
+  (<code>cilium</code> or <code>calico</code>) in <code>magnum-system</code>.  The legacy <code>ApplyOnce</code>
+  <code>ClusterResourceSet</code> no longer includes Cilium or Calico manifests.</li>
+<li><strong>Version selection:</strong> when <code>cilium_tag</code> or <code>calico_tag</code> is unset,
+  <code>ClusterCNI.spec.version</code> is left empty so the controller selects the newest
+  catalog version compatible with the cluster's Kubernetes version and steps it
+  forward automatically during Kubernetes upgrades.  Setting a minor
+  (for example <code>1.19</code> or <code>3.32</code>) tracks that minor's latest patch; setting a
+  full version pins that patch.</li>
+<li><strong>Status mapping:</strong> Magnum holds <code>CREATE_IN_PROGRESS</code> and <code>UPDATE_IN_PROGRESS</code>
+  until <code>ClusterCNI</code> converges on the current generation with <code>Ready=True</code>,
+  surfaces progress messages in <code>status_reason</code>, and fails fast on terminal CNI
+  errors (<code>NoUpgradePath</code>, <code>NoCompatibleVersion</code>, <code>DowngradeRejected</code>,
+  <code>UnknownVersion</code>, <code>ConflictingClusterResourceSet</code>).  Health monitoring also
+  reports <code>cni: ok|nok</code> in <code>health_status_reason</code>.</li>
+<li><strong>Cluster deletion:</strong> deletes the <code>ClusterCNI</code> resource; the underlying
+  <code>HelmReleaseProxy</code> is owned by the Cluster API <code>Cluster</code> and removed with it.</li>
+</ul>
+<h2 id="adopting-existing-clusters">Adopting existing clusters</h2>
+<p>Clusters created by earlier releases already have Cilium or Calico installed by
+the legacy <code>ApplyOnce</code> <code>ClusterResourceSet</code>.  When such a cluster is upgraded:</p>
+<ul>
+<li>The driver creates its <code>ClusterCNI</code> and removes any CNI manifests from the
+  legacy <code>ClusterResourceSet</code> Secret.</li>
+<li><code>cluster-api-addon-provider-cni</code> detects the running version on the workload
+  cluster, takes over at that exact version (Helm ownership takeover for
+  Cilium; Tigera operator migration from <code>kube-system</code> to <code>calico-system</code> for
+  Calico), and then upgrades step-by-step alongside the Kubernetes upgrade.</li>
+<li>If the cluster inherited a pinned <code>cilium_tag</code> or <code>calico_tag</code> from its
+  previous template and the new template omits that label, the pin is cleared
+  automatically so the controller can advance the CNI.  To clear an explicit
+  cluster-level pin (or a stale pin from an earlier template), set
+  <code>cilium_tag=""</code> or <code>calico_tag=""</code> on the target cluster template.</li>
+</ul>
+<p>Legacy clusters that have not yet been upgraded continue to function normally;
+status polling and health checks treat a missing <code>ClusterCNI</code> as a no-op.</p>
+<h2 id="private-registries-and-chart-mirrors">Private registries and chart mirrors</h2>
+<ul>
+<li><strong>Container images (<code>container_infra_prefix</code>):</strong> for Calico, the driver sets
+  <code>ClusterCNI.spec.imageRepository</code>.  Because <code>cluster-api-addon-provider-cni</code>
+  deploys Calico via <code>tigera-operator</code>, private mirrors must mirror
+  <code>tigera/operator</code> under <code>&lt;prefix&gt;/tigera/operator</code> and operator-managed
+  Calico images (such as <code>calico/node</code>, <code>calico/cni</code>,
+  <code>calico/kube-controllers</code>, <code>calico/typha</code>, <code>calico/apiserver</code>, <code>calico/csi</code>,
+  <code>calico/node-driver-registrar</code>, and <code>calico/pod2daemon-flexvol</code>) under
+  <code>&lt;prefix&gt;/calico/*</code>.  For Cilium, the driver maps every Cilium component
+  repository through <code>ClusterCNI.spec.providerConfig</code> using Magnum's
+  <code>&lt;prefix&gt;/cilium-&lt;component&gt;</code> naming with <code>useDigest: false</code> and leaves
+  image tags unmanaged so the chart controls tags across upgrades.</li>
+<li><strong>Helm chart mirrors:</strong> configure <code>--catalog-dir</code> on
+  <code>cluster-api-addon-provider-cni</code> to point the built-in catalogs at an
+  internal HTTP or OCI chart mirror.  Any <code>chartRepository</code>,
+  <code>chartCredentials</code>, or <code>chartTLSConfig</code> set directly on an existing
+  <code>ClusterCNI</code> is preserved across Magnum upgrades.</li>
+</ul>
+<h2 id="troubleshooting">Troubleshooting</h2>
+<p>Check the <code>ClusterCNI</code> resources in <code>magnum-system</code>:</p>
+<div class="highlight"><pre><span></span><code><span class="gp">$ </span>kubectl<span class="w"> </span>-n<span class="w"> </span>magnum-system<span class="w"> </span>get<span class="w"> </span>clustercnis
+<span class="go">NAME         TYPE     VERSION   TARGET    READY   REASON     AGE</span>
+<span class="go">kube-abcde   cilium   1.18.17   1.19.11   False   Upgrading  3d</span>
+</code></pre></div>
+<p>Inspect conditions and events with <code>kubectl -n magnum-system describe clustercni &lt;stack-id&gt;</code>,
+and check the corresponding <code>&lt;stack-id&gt;-cni</code> <code>HelmReleaseProxy</code> in <code>magnum-system</code>.</p>
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+  <script>var tabs=__md_get("__tabs");if(Array.isArray(tabs))e:for(var set of document.querySelectorAll(".tabbed-set")){var tab,labels=set.querySelector(".tabbed-labels");for(tab of tabs)for(var label of labels.getElementsByTagName("label"))if(label.innerText.trim()===tab){var input=document.getElementById(label.htmlFor);input.checked=!0;continue e}}</script>
+
+        </div>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+    <div class="md-copyright__highlight">
+      Cluster API driver for Magnum is a community effort led by <a href="https://vexxhost.com">VEXXHOST, Inc.</a>
+    </div>
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    <script id="__config" type="application/json">{"base": "../..", "features": ["content.tabs.link", "navigation.tracking"], "search": "../../assets/javascripts/workers/search.208ed371.min.js", "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}}</script>
+    
+    
+      <script src="../../assets/javascripts/bundle.b4d07000.min.js"></script>
+      
+    
+  </body>
+</html>
