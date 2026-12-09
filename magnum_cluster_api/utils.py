@@ -41,7 +41,7 @@ from tenacity import retry, retry_if_exception_type
 
 from magnum_cluster_api import clients
 from magnum_cluster_api import exceptions as mcapi_exceptions
-from magnum_cluster_api import image_utils, images, objects
+from magnum_cluster_api import image_utils, images, magnum_cluster_api, objects
 from magnum_cluster_api.cache import ServerGroupCache
 
 AVAILABLE_OPERATING_SYSTEMS = ["ubuntu", "debian", "flatcar", "rockylinux"]
@@ -497,8 +497,81 @@ def lookup_image(cli: clients.OpenStackClients, image_ref: str) -> dict:
 
 
 def validate_network_driver(network_driver: str | None):
-    if network_driver not in ["cilium", "calico"]:
+    if (
+        not isinstance(network_driver, str)
+        or magnum_cluster_api.cni_tag_label(network_driver) is None
+    ):
         raise mcapi_exceptions.UnsupportedCNI(network_driver=network_driver)
+
+
+def validate_cni_tag(network_driver: str | None, labels: dict | None) -> str | None:
+    if not isinstance(network_driver, str):
+        return None
+    tag_key = magnum_cluster_api.cni_tag_label(network_driver)
+    if tag_key is None:
+        return None
+    raw_value = (labels or {}).get(tag_key)
+    if raw_value is None:
+        return None
+    if not isinstance(raw_value, str):
+        raise mcapi_exceptions.InvalidCNITag(label=tag_key, value=raw_value)
+    try:
+        return magnum_cluster_api.validate_cni_version(network_driver, raw_value)
+    except magnum_cluster_api.CniValidationError as err:
+        raise mcapi_exceptions.InvalidCNITag(label=tag_key, value=raw_value) from err
+
+
+def _stringify_labels(labels: dict | None) -> dict[str, str]:
+    return {k: "" if v is None else str(v) for k, v in (labels or {}).items()}
+
+
+def validate_cluster_upgrade(
+    cluster: magnum_objects.Cluster,
+    cluster_template: magnum_objects.ClusterTemplate,
+) -> dict[str, str]:
+    validate_kube_tag(cluster_template.labels)
+    validate_network_driver(cluster_template.network_driver)
+
+    old_template = getattr(cluster, "cluster_template", None)
+    old_driver = getattr(old_template, "network_driver", None)
+    if isinstance(old_driver, str) and old_driver != cluster_template.network_driver:
+        raise exception.NotSupported(
+            operation=(
+                f"Changing cluster network_driver during upgrade from "
+                f"{old_driver!r} to {cluster_template.network_driver!r}"
+            )
+        )
+
+    validate_cni_tag(cluster_template.network_driver, cluster_template.labels)
+
+    old_template_labels = getattr(old_template, "labels", None)
+    if not isinstance(old_template_labels, dict):
+        old_template_labels = {}
+    new_template_labels = cluster_template.labels or {}
+    current_labels = cluster.labels or {}
+
+    updated_labels = magnum_cluster_api.sync_cni_labels(
+        cluster_template.network_driver,
+        _stringify_labels(old_template_labels),
+        _stringify_labels(new_template_labels),
+        _stringify_labels(current_labels),
+    )
+
+    tag_key = magnum_cluster_api.cni_tag_label(cluster_template.network_driver)
+    if (
+        tag_key is not None
+        and tag_key not in new_template_labels
+        and tag_key in updated_labels
+        and tag_key in current_labels
+        and not isinstance(current_labels[tag_key], str)
+    ):
+        raise mcapi_exceptions.InvalidCNITag(
+            label=tag_key, value=current_labels[tag_key]
+        )
+    validate_cni_tag(cluster_template.network_driver, updated_labels)
+
+    updated_labels["kube_tag"] = cluster_template.labels["kube_tag"]
+    return updated_labels
 
 
 def validate_kube_tag(labels: dict | None, required: bool = True) -> str | None:
@@ -524,12 +597,18 @@ def validate_cluster(
     ctx: context.RequestContext,
     cluster: magnum_objects.Cluster,
     master_count: int | None = None,
+    validate_cni_tag_label: bool = True,
 ):
     # Check network driver
     validate_network_driver(cluster.cluster_template.network_driver)
 
     # Check required kube_tag label
     validate_kube_tag(cluster.labels)
+
+    # Check optional CNI version override label (skipped on resize so legacy
+    # clusters with custom tags created before ClusterCNI remain resizable)
+    if validate_cni_tag_label:
+        validate_cni_tag(cluster.cluster_template.network_driver, cluster.labels)
 
     # Check master count
     effective_master_count = (

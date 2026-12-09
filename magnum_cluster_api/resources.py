@@ -47,7 +47,6 @@ from magnum_cluster_api import (
 from magnum_cluster_api.integrations import cinder, manila
 
 CONF = cfg.CONF
-CALICO_TAG = "v3.32.1"
 
 CLUSTER_CLASS_NODE_VOLUME_DETACH_TIMEOUT = "300s"  # seconds
 
@@ -414,46 +413,26 @@ class LegacyClusterResourcesSecret(ClusterBase):
             importlib_resources.files("magnum_cluster_api") / "manifests"
         )
 
-        data = magnum_cluster_api.Driver.get_legacy_cluster_resource_secret_data(
-            self.cluster
-        )
-
         data = {
-            **data,
-            **{
-                "cloud-config-secret.yaml": yaml.dump(
-                    {
-                        "apiVersion": pykube.Secret.version,
-                        "kind": pykube.Secret.kind,
-                        "metadata": {
-                            "name": "cloud-config",
-                            "namespace": "kube-system",
-                        },
-                        "stringData": {
-                            "cloud.conf": utils.generate_cloud_controller_manager_config(
-                                self.context,
-                                self.pykube_api,
-                                self.cluster,
-                            ),
-                            "ca.crt": magnum_utils.get_openstack_ca(),
-                        },
-                    }
-                ),
-            },
+            "cloud-config-secret.yaml": yaml.dump(
+                {
+                    "apiVersion": pykube.Secret.version,
+                    "kind": pykube.Secret.kind,
+                    "metadata": {
+                        "name": "cloud-config",
+                        "namespace": "kube-system",
+                    },
+                    "stringData": {
+                        "cloud.conf": utils.generate_cloud_controller_manager_config(
+                            self.context,
+                            self.pykube_api,
+                            self.cluster,
+                        ),
+                        "ca.crt": magnum_utils.get_openstack_ca(),
+                    },
+                }
+            ),
         }
-
-        if self.cluster.cluster_template.network_driver == "calico":
-            calico_version = self.cluster.labels.get("calico_tag", CALICO_TAG)
-            data = {
-                **data,
-                **{
-                    "calico.yml": image_utils.update_manifest_images(
-                        self.cluster.uuid,
-                        os.path.join(manifests_path, f"calico/{calico_version}.yaml"),
-                        repository=repository,
-                    )
-                },
-            }
 
         if manila.is_enabled(self.cluster):
             data = {
@@ -905,17 +884,6 @@ class Cluster(ClusterBase):
     @property
     def name(self) -> str:
         return self.cluster.stack_id
-
-    @property
-    def labels(self) -> dict:
-        labels = {}
-        if self.cluster.cluster_template.network_driver == "calico":
-            cni_version = self.cluster.labels.get("calico_tag", CALICO_TAG)
-            labels = {
-                "cni": f"calico-{cni_version}",
-            }
-
-        return {**super().labels, **labels}
 
     def get_or_none(self) -> objects.Cluster:
         return objects.Cluster.objects(

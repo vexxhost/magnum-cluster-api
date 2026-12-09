@@ -24,6 +24,7 @@ from github import Auth, Github
 from github.GithubException import GithubException, UnknownObjectException
 
 RELEASE_REPOSITORY = "vexxhost/capo-image-elements"
+CNI_PROVIDER_REPOSITORY = "vexxhost/cluster-api-addon-provider-cni"
 IMAGE_PREFIX = "ubuntu-24.04"
 
 BASE_JOB_NAME = "magnum-cluster-api-hydrophone"
@@ -50,6 +51,15 @@ KUBELET_SERVING_CERT_VERIFICATION_FOCUS = [
 ]
 
 KUBERNETES_IMAGE_RE = re.compile(r"^.+-v(?P<version>[0-9]+\.[0-9]+\.[0-9]+)\.qcow2$")
+CNI_PROVIDER_VERSION_RE = re.compile(
+    r"^CNI_PROVIDER_VERSION=\$\{CNI_PROVIDER_VERSION:-(?P<version>[^}]+)\}\s*$",
+    re.MULTILINE,
+)
+SEMVER_RE = re.compile(
+    r"^v?(?P<major>[0-9]+)\.(?P<minor>[0-9]+)(?:\.(?P<patch>[0-9]+))?"
+    r"(?:-(?P<prerelease>[0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$"
+)
+COMPARATOR_RE = re.compile(r"^(?P<op>>=|<=|==|>|<|=)\s*(?P<version>.+)$")
 
 
 class ScriptError(RuntimeError):
@@ -67,6 +77,153 @@ class Release:
 class IndentedDumper(yaml.SafeDumper):
     def increase_indent(self, flow: bool = False, indentless: bool = False) -> Any:
         return super().increase_indent(flow, False)
+
+
+@dataclass(frozen=True, order=True)
+class Semver:
+    major: int
+    minor: int
+    patch: int
+    is_release: bool
+    prerelease: tuple[tuple[int, int | str], ...] = ()
+
+
+def parse_semver(raw: str) -> Semver:
+    match = SEMVER_RE.match(raw.strip())
+    if not match:
+        raise ScriptError(f"Invalid semantic version {raw!r}")
+    prerelease_raw = match.group("prerelease")
+    if prerelease_raw is None:
+        return Semver(
+            major=int(match.group("major")),
+            minor=int(match.group("minor")),
+            patch=int(match.group("patch") or 0),
+            is_release=True,
+        )
+    prerelease_parts = tuple(
+        (0, int(part)) if part.isdigit() else (1, part)
+        for part in prerelease_raw.split(".")
+    )
+    return Semver(
+        major=int(match.group("major")),
+        minor=int(match.group("minor")),
+        patch=int(match.group("patch") or 0),
+        is_release=False,
+        prerelease=prerelease_parts,
+    )
+
+
+def semver_matches_constraint(version: str, constraint: str) -> bool:
+    target = parse_semver(version)
+    or_groups = [group.strip() for group in constraint.split("||") if group.strip()]
+    if not or_groups:
+        raise ScriptError(f"Empty Kubernetes version constraint {constraint!r}")
+
+    for group in or_groups:
+        clauses = [clause.strip() for clause in group.split(",") if clause.strip()]
+        if not clauses:
+            raise ScriptError(f"Empty constraint clause in {constraint!r}")
+        matched = True
+        for clause in clauses:
+            comp = COMPARATOR_RE.match(clause)
+            if not comp:
+                raise ScriptError(
+                    f"Unsupported Kubernetes version comparator {clause!r} "
+                    f"in {constraint!r}"
+                )
+            op = comp.group("op")
+            bound = parse_semver(comp.group("version"))
+            if op == ">=":
+                ok = target >= bound
+            elif op == "<=":
+                ok = target <= bound
+            elif op == ">":
+                ok = target > bound
+            elif op == "<":
+                ok = target < bound
+            else:
+                ok = target == bound
+            if not ok:
+                matched = False
+                break
+        if matched:
+            return True
+    return False
+
+
+def parse_cni_provider_version(plugin_text: str) -> str:
+    match = CNI_PROVIDER_VERSION_RE.search(plugin_text)
+    if not match:
+        raise ScriptError(
+            "Unable to find CNI_PROVIDER_VERSION default in devstack/plugin.sh"
+        )
+    return match.group("version").strip().strip("\"'")
+
+
+def parse_cni_catalog_constraints(
+    catalog_yaml: str, network_driver: str
+) -> tuple[str, ...]:
+    data = yaml.safe_load(catalog_yaml)
+    if not isinstance(data, dict) or not isinstance(data.get("minors"), list):
+        raise ScriptError(f"Invalid CNI catalog format for {network_driver}")
+    constraints = []
+    for entry in data["minors"]:
+        if isinstance(entry, dict) and isinstance(entry.get("kubernetes"), str):
+            constraints.append(entry["kubernetes"])
+    if not constraints:
+        raise ScriptError(
+            f"CNI catalog for {network_driver} defines no Kubernetes constraints"
+        )
+    return tuple(constraints)
+
+
+def cni_supports_kubernetes(
+    version: str,
+    network_driver: str,
+    cni_catalogs: dict[str, tuple[str, ...]] | None,
+) -> bool:
+    if cni_catalogs is None:
+        return True
+    constraints = cni_catalogs.get(network_driver)
+    if constraints is None:
+        return True
+    return any(
+        semver_matches_constraint(version, constraint) for constraint in constraints
+    )
+
+
+def fetch_cni_catalogs(
+    repository: str,
+    ref: str,
+    network_drivers: tuple[str, ...] = NETWORK_DRIVERS,
+) -> dict[str, tuple[str, ...]]:
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    github = Github(auth=Auth.Token(token)) if token else Github()
+
+    try:
+        repo = github.get_repo(repository)
+        catalogs: dict[str, tuple[str, ...]] = {}
+        for driver in network_drivers:
+            content = repo.get_contents(f"catalog/{driver}.yaml", ref=ref)
+            if isinstance(content, list):
+                raise ScriptError(
+                    f"Expected file for catalog/{driver}.yaml in {repository}@{ref}"
+                )
+            catalogs[driver] = parse_cni_catalog_constraints(
+                content.decoded_content.decode("utf-8"), driver
+            )
+        return catalogs
+    except UnknownObjectException as exc:
+        raise ScriptError(f"Unable to find CNI catalog in {repository}@{ref}") from exc
+    except GithubException as exc:
+        message = str(exc)
+        if isinstance(exc.data, dict) and exc.data.get("message"):
+            message = str(exc.data["message"])
+        raise ScriptError(
+            f"GitHub API request failed for {repository}@{ref}: {message}"
+        ) from exc
+    finally:
+        github.close()
 
 
 def semver_key(version: str) -> tuple[int, int, int]:
@@ -164,18 +321,44 @@ def job_name(entry: Any) -> str | None:
     return name if isinstance(name, str) else None
 
 
-def hydrophone_jobs(release: Release) -> list[dict[str, Any]]:
-    generated_jobs = [
-        f"{VERSIONED_JOB_PREFIX}{version}-{network_driver}"
+def hydrophone_jobs(
+    release: Release,
+    cni_catalogs: dict[str, tuple[str, ...]] | None = None,
+) -> list[dict[str, Any]]:
+    check_jobs: list[Any] = []
+    gate_jobs: list[str] = []
+    for version in release.versions:
+        for network_driver in NETWORK_DRIVERS:
+            name = f"{VERSIONED_JOB_PREFIX}{version}-{network_driver}"
+            if cni_supports_kubernetes(version, network_driver, cni_catalogs):
+                check_jobs.append(name)
+                gate_jobs.append(name)
+            else:
+                check_jobs.append({name: {"voting": False}})
+
+    default_cni = NETWORK_DRIVERS[0]
+    supported_default_versions = [
+        version
         for version in release.versions
-        for network_driver in NETWORK_DRIVERS
-    ] + [KUBELET_SERVING_CERT_VERIFICATION_JOB]
+        if cni_supports_kubernetes(version, default_cni, cni_catalogs)
+    ]
+    kubelet_cert_version = (
+        supported_default_versions[-1]
+        if supported_default_versions
+        else release.versions[-1]
+    )
+    if supported_default_versions:
+        check_jobs.append(KUBELET_SERVING_CERT_VERIFICATION_JOB)
+        gate_jobs.append(KUBELET_SERVING_CERT_VERIFICATION_JOB)
+    else:
+        check_jobs.append({KUBELET_SERVING_CERT_VERIFICATION_JOB: {"voting": False}})
+
     jobs = [
         {
             "project-template": {
                 "name": PROJECT_TEMPLATE_NAME,
-                "check": {"jobs": list(generated_jobs)},
-                "gate": {"jobs": list(generated_jobs)},
+                "check": {"jobs": check_jobs},
+                "gate": {"jobs": gate_jobs},
             }
         },
         {
@@ -228,7 +411,7 @@ def hydrophone_jobs(release: Release) -> list[dict[str, Any]]:
         {
             "job": {
                 "name": KUBELET_SERVING_CERT_VERIFICATION_JOB,
-                "parent": f"{VERSIONED_JOB_PREFIX}{release.versions[-1]}-{NETWORK_DRIVERS[0]}",
+                "parent": f"{VERSIONED_JOB_PREFIX}{kubelet_cert_version}-{default_cni}",
                 "vars": {
                     "kubelet_serving_cert_verification": True,
                     "hydrophone_focus": list(KUBELET_SERVING_CERT_VERIFICATION_FOCUS),
@@ -274,6 +457,13 @@ def main(argv: list[str] | None = None) -> int:
     root = Path(__file__).resolve().parents[2]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repository", default=RELEASE_REPOSITORY)
+    parser.add_argument("--cni-repository", default=CNI_PROVIDER_REPOSITORY)
+    parser.add_argument("--cni-provider-version", default=None)
+    parser.add_argument(
+        "--devstack-plugin-file",
+        type=Path,
+        default=root / "devstack/plugin.sh",
+    )
     parser.add_argument("--image-prefix", default=IMAGE_PREFIX)
     parser.add_argument("--jobs-file", type=Path, default=root / "zuul.d/jobs.yaml")
     parser.add_argument(
@@ -296,8 +486,12 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         release = latest_release(args.repository, args.image_prefix)
+        cni_provider_version = args.cni_provider_version or parse_cni_provider_version(
+            args.devstack_plugin_file.read_text()
+        )
+        cni_catalogs = fetch_cni_catalogs(args.cni_repository, cni_provider_version)
         args.jobs_file.write_text(prune_jobs_text(args.jobs_file.read_text()))
-        dump_yaml(args.hydrophone_jobs_file, hydrophone_jobs(release))
+        dump_yaml(args.hydrophone_jobs_file, hydrophone_jobs(release, cni_catalogs))
         dump_yaml(
             args.project_file,
             [{"project": {"templates": [PROJECT_TEMPLATE_NAME]}}],
@@ -308,10 +502,15 @@ def main(argv: list[str] | None = None) -> int:
 
     print(
         f"Updated Kubernetes versions in Zuul jobs from "
-        f"{args.repository} {release.name} ({release.tag_name}):"
+        f"{args.repository} {release.name} ({release.tag_name}) "
+        f"using {args.cni_repository} {cni_provider_version}:"
     )
     for version in release.versions:
-        print(f"  v{version}")
+        voting = [
+            f"{driver} ({'voting' if cni_supports_kubernetes(version, driver, cni_catalogs) else 'non-voting'})"
+            for driver in NETWORK_DRIVERS
+        ]
+        print(f"  v{version}: {', '.join(voting)}")
 
     return 0
 
@@ -391,6 +590,118 @@ class KubernetesBumpTests(unittest.TestCase):
         self.assertEqual(
             document[-1]["job"]["parent"],
             "magnum-cluster-api-hydrophone-v1.33.12-calico",
+        )
+
+    def test_parse_cni_provider_version_from_devstack_plugin(self) -> None:
+        text = dedent(
+            """
+            #!/bin/bash
+            CNI_PROVIDER_VERSION=${CNI_PROVIDER_VERSION:-v0.1.1}
+            """
+        )
+        self.assertEqual(parse_cni_provider_version(text), "v0.1.1")
+        with self.assertRaises(ScriptError):
+            parse_cni_provider_version("# no version here\n")
+
+    def test_semver_matches_catalog_constraints(self) -> None:
+        self.assertTrue(semver_matches_constraint("1.35.10", ">= 1.33.0-0, < 1.37.0-0"))
+        self.assertTrue(semver_matches_constraint("1.36.6", ">= 1.33.0-0, < 1.37.0-0"))
+        self.assertFalse(semver_matches_constraint("1.37.0", ">= 1.33.0-0, < 1.37.0-0"))
+        self.assertFalse(semver_matches_constraint("1.37.2", ">= 1.33.0-0, < 1.37.0-0"))
+        self.assertFalse(semver_matches_constraint("1.32.9", ">= 1.33.0-0, < 1.37.0-0"))
+        self.assertTrue(
+            semver_matches_constraint(
+                "1.37.2", ">= 1.32.0-0, < 1.35.0-0 || >= 1.37.0-0, < 1.38.0-0"
+            )
+        )
+        with self.assertRaises(ScriptError):
+            semver_matches_constraint("1.36.6", "~1.36")
+
+    def test_hydrophone_jobs_marks_unsupported_cni_non_voting(self) -> None:
+        release = Release(
+            tag_name="2026.11-2",
+            name="2026.11-2",
+            image_prefix=IMAGE_PREFIX,
+            versions=("1.36.6", "1.37.2"),
+        )
+        catalogs = {
+            "calico": parse_cni_catalog_constraints(
+                dedent(
+                    """
+                    type: calico
+                    minors:
+                      - minor: "3.33"
+                        version: v3.33.1
+                        kubernetes: ">= 1.35.0-0, < 1.38.0-0"
+                    """
+                ),
+                "calico",
+            ),
+            "cilium": parse_cni_catalog_constraints(
+                dedent(
+                    """
+                    type: cilium
+                    minors:
+                      - minor: "1.20"
+                        version: 1.20.5
+                        kubernetes: ">= 1.33.0-0, < 1.37.0-0"
+                    """
+                ),
+                "cilium",
+            ),
+        }
+        document = hydrophone_jobs(release, cni_catalogs=catalogs)
+        template = document[0]["project-template"]
+        self.assertEqual(
+            template["check"]["jobs"],
+            [
+                "magnum-cluster-api-hydrophone-v1.36.6-calico",
+                "magnum-cluster-api-hydrophone-v1.36.6-cilium",
+                "magnum-cluster-api-hydrophone-v1.37.2-calico",
+                {"magnum-cluster-api-hydrophone-v1.37.2-cilium": {"voting": False}},
+                "magnum-cluster-api-hydrophone-kubelet-serving-cert-verification",
+            ],
+        )
+        self.assertEqual(
+            template["gate"]["jobs"],
+            [
+                "magnum-cluster-api-hydrophone-v1.36.6-calico",
+                "magnum-cluster-api-hydrophone-v1.36.6-cilium",
+                "magnum-cluster-api-hydrophone-v1.37.2-calico",
+                "magnum-cluster-api-hydrophone-kubelet-serving-cert-verification",
+            ],
+        )
+        self.assertEqual(
+            document[-1]["job"]["parent"],
+            "magnum-cluster-api-hydrophone-v1.37.2-calico",
+        )
+
+    def test_hydrophone_jobs_picks_newest_supported_calico_for_kubelet_cert_job(
+        self,
+    ) -> None:
+        release = Release(
+            tag_name="2026.12-1",
+            name="2026.12-1",
+            image_prefix=IMAGE_PREFIX,
+            versions=("1.36.6", "1.38.0"),
+        )
+        catalogs = {
+            "calico": (">= 1.35.0-0, < 1.38.0-0",),
+            "cilium": (">= 1.33.0-0, < 1.37.0-0",),
+        }
+        document = hydrophone_jobs(release, cni_catalogs=catalogs)
+        template = document[0]["project-template"]
+        self.assertIn(
+            {"magnum-cluster-api-hydrophone-v1.38.0-calico": {"voting": False}},
+            template["check"]["jobs"],
+        )
+        self.assertIn(
+            "magnum-cluster-api-hydrophone-kubelet-serving-cert-verification",
+            template["gate"]["jobs"],
+        )
+        self.assertEqual(
+            document[-1]["job"]["parent"],
+            "magnum-cluster-api-hydrophone-v1.36.6-calico",
         )
 
     def test_prune_jobs_text_preserves_non_hydrophone_job_format(self) -> None:

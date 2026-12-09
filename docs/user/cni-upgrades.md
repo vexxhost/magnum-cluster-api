@@ -1,8 +1,17 @@
 # CNI Upgrade Guide
 
-This guide provides step-by-step instructions for upgrading the Container
-Network Interface (CNI) plugin within your Magnum-provisioned Kubernetes
-cluster. It covers both **Cilium** and **Calico** upgrade procedures.
+!!! note "Automated CNI upgrades"
+
+    Clusters managed by `magnum-cluster-api` with
+    [cluster-api-addon-provider-cni](../admin/cni-lifecycle.md) upgrade Cilium
+    and Calico automatically during `openstack coe cluster upgrade`, including
+    adopting clusters originally created with legacy `ClusterResourceSet`
+    manifests.  Use the manual procedures below only for clusters that are not
+    managed by the CNI lifecycle controller.
+
+This guide provides step-by-step instructions for manually upgrading the
+Container Network Interface (CNI) plugin within your Magnum-provisioned
+Kubernetes cluster. It covers both **Cilium** and **Calico** upgrade procedures.
 
 !!! warning "Read before proceeding"
 
@@ -44,9 +53,10 @@ Before starting any CNI upgrade, ensure you have the following:
 
 ## Cilium Upgrade
 
-Cilium is deployed in Magnum clusters via a Helm chart (vendored at version
-**1.15.3**). The recommended upgrade path is to use Helm directly against the
-running cluster.
+On legacy clusters created before `cluster-api-addon-provider-cni` integration,
+Cilium was deployed via a Helm chart (vendored at version **1.15.3**). The
+recommended manual upgrade path is to use Helm directly against the running
+cluster.
 
 ### Supported upgrade path
 
@@ -127,9 +137,9 @@ helm uninstall cilium-preflight -n kube-system
 
 ### Step 5 — Perform the upgrade
 
-Since Magnum deploys Cilium via a ClusterResourceSet (rendered `helm template`
-output applied as raw manifests), it is **not** installed as a Helm release. You
-have two options:
+On legacy clusters, Magnum deployed Cilium via a ClusterResourceSet (rendered
+`helm template` output applied as raw manifests), so it is **not** installed as
+a Helm release. You have two options:
 
 #### Option A — Install as a Helm release (recommended for ongoing management)
 
@@ -232,8 +242,8 @@ kubectl exec -n kube-system "$cilium_pod" -- cilium connectivity test 2>/dev/nul
 
 !!! important
 
-    The Magnum Cluster API driver manages Cilium via a **ClusterResourceSet**
-    with `ApplyOnce` strategy. This means the CNI manifests are applied only
+    Legacy Magnum Cluster API clusters deployed Cilium via a **ClusterResourceSet**
+    with `ApplyOnce` strategy. This means the CNI manifests were applied only
     at cluster creation and are **not** reapplied during subsequent cluster
     updates or reconciliations. However, to avoid any risk of version mismatch
     in the future:
@@ -266,10 +276,10 @@ and cluster configuration.
 
 ## Calico Upgrade
 
-Calico is deployed in Magnum clusters via raw upstream manifests (not a Helm
-chart). The current default version is **v3.31.3**. The recommended upgrade
-approach is to use the **Calico Operator with Helm**, which provides a cleaner
-upgrade path than raw manifests.
+On legacy clusters created before `cluster-api-addon-provider-cni` integration,
+Calico was deployed via raw upstream manifests (not a Helm chart). The
+recommended manual upgrade approach is to use the **Calico Operator with Helm**,
+which provides a cleaner upgrade path than raw manifests.
 
 ### Supported upgrade path
 
@@ -476,9 +486,9 @@ kubectl delete namespace cni-upgrade-test
 
 !!! important
 
-    The Magnum Cluster API driver manages CNI via a **ClusterResourceSet** with
-    `ApplyOnce` strategy, meaning the CNI manifests are applied only at cluster
-    creation and are **not** automatically reapplied during updates or
+    Legacy Magnum Cluster API clusters deployed CNI via a **ClusterResourceSet**
+    with `ApplyOnce` strategy, meaning the CNI manifests were applied only at
+    cluster creation and are **not** automatically reapplied during updates or
     reconciliations. Your manually upgraded CNI will not be overwritten by
     normal cluster operations.
 

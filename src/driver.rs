@@ -4,6 +4,7 @@ use crate::{
     addons::{self, ClusterAddon},
     clients::kubernetes::{self, ClientHelpers},
     cluster_api::clusterresourcesets::ClusterResourceSet,
+    cni,
     features,
     magnum::{self},
     resources::ClusterClassBuilder,
@@ -171,6 +172,45 @@ impl Driver {
             })
         })
     }
+
+    fn preflight_cluster_cni(
+        &self,
+        py: Python<'_>,
+        cluster: &magnum::Cluster,
+        is_single_node: bool,
+    ) -> PyResult<()> {
+        Python::detach(py, || {
+            get_runtime().block_on(async {
+                cni::preflight_cluster_cni(&self.client, &self.namespace, cluster, is_single_node)
+                    .await?;
+                Ok(())
+            })
+        })
+    }
+
+    fn apply_cluster_cni(
+        &self,
+        py: Python<'_>,
+        cluster: &magnum::Cluster,
+        is_single_node: bool,
+    ) -> PyResult<()> {
+        Python::detach(py, || {
+            get_runtime().block_on(async {
+                cni::apply_cluster_cni(&self.client, &self.namespace, cluster, is_single_node)
+                    .await?;
+                Ok(())
+            })
+        })
+    }
+
+    fn delete_cluster_cni(&self, py: Python<'_>, cluster: &magnum::Cluster) -> PyResult<()> {
+        Python::detach(py, || {
+            get_runtime().block_on(async {
+                cni::delete_cluster_cni(&self.client, &self.namespace, cluster).await?;
+                Ok(())
+            })
+        })
+    }
 }
 
 #[pymethods]
@@ -244,20 +284,6 @@ impl Driver {
     //               migrated all the code to Rust.
     #[classmethod]
     #[pyo3(signature = (cluster))]
-    fn get_legacy_cluster_resource_secret_data(
-        _cls: &Bound<'_, PyType>,
-        cluster: Py<PyAny>,
-        py: Python<'_>,
-    ) -> PyResult<Option<BTreeMap<String, String>>> {
-        let cluster: magnum::Cluster = cluster.extract(py)?;
-
-        Ok(Secret::from(cluster).string_data)
-    }
-
-    // TODO(mnaser): We should move this out of the Python-facing implementation once we have
-    //               migrated all the code to Rust.
-    #[classmethod]
-    #[pyo3(signature = (cluster))]
     fn get_cloud_provider_cluster_resource_secret_data(
         _cls: &Bound<'_, PyType>,
         cluster: Py<PyAny>,
@@ -299,32 +325,146 @@ impl Driver {
         Ok(cluster.cluster_addon_secret(&addon)?.string_data)
     }
 
-    fn create_cluster(&self, py: Python<'_>, cluster: Py<PyAny>) -> PyResult<()> {
+    #[pyo3(signature = (cluster, is_single_node=false))]
+    fn create_cluster(
+        &self,
+        py: Python<'_>,
+        cluster: Py<PyAny>,
+        is_single_node: bool,
+    ) -> PyResult<()> {
         let cluster: magnum::Cluster = cluster.extract(py)?;
+
+        // Validate CNI spec and confirm the ClusterCNI CRD is installed before
+        // creating any Kubernetes resources.
+        self.preflight_cluster_cni(py, &cluster, is_single_node)?;
 
         self.apply_cluster_class(py)?;
         self.create_legacy_cluster_resource_set(py, &cluster)?;
         self.apply_cloud_provider_cluster_resource_set(py, &cluster, false)?;
+        self.apply_cluster_cni(py, &cluster, is_single_node)?;
 
         Ok(())
     }
 
-    fn upgrade_cluster(&self, py: Python<'_>, cluster: Py<PyAny>) -> PyResult<()> {
+    /// Read-only CNI preflight check (spec validation, CRD reachability, and
+    /// immutable `type` check) before mutating Magnum DB or Kubernetes state.
+    #[pyo3(signature = (cluster, is_single_node=false))]
+    fn preflight_cluster_cni_check(
+        &self,
+        py: Python<'_>,
+        cluster: Py<PyAny>,
+        is_single_node: bool,
+    ) -> PyResult<()> {
+        let cluster: magnum::Cluster = cluster.extract(py)?;
+        self.preflight_cluster_cni(py, &cluster, is_single_node)
+    }
+
+    #[pyo3(signature = (cluster, is_single_node=false, apply_cluster_class=true))]
+    fn upgrade_cluster(
+        &self,
+        py: Python<'_>,
+        cluster: Py<PyAny>,
+        is_single_node: bool,
+        apply_cluster_class: bool,
+    ) -> PyResult<()> {
         let cluster: magnum::Cluster = cluster.extract(py)?;
 
-        self.apply_cluster_class(py)?;
+        // Run a read-only CNI preflight check (spec validation, CRD presence,
+        // immutable type check) before deleting live workload CCM/CSI pods, and
+        // write ClusterCNI only once the earlier upgrade steps succeed.
+        self.preflight_cluster_cni(py, &cluster, is_single_node)?;
+        if apply_cluster_class {
+            self.apply_cluster_class(py)?;
+        }
         self.apply_cloud_provider_cluster_resource_set(py, &cluster, true)?;
+        self.apply_cluster_cni(py, &cluster, is_single_node)?;
 
         Ok(())
+    }
+
+    /// Snapshot an existing `ClusterCNI` spec as JSON (or `None` if absent)
+    /// so an upgrade can restore it if a later step fails.
+    fn snapshot_cluster_cni(&self, py: Python<'_>, cluster_name: String) -> PyResult<Option<String>> {
+        Python::detach(py, || {
+            get_runtime().block_on(async {
+                Ok(cni::snapshot_cluster_cni(&self.client, &self.namespace, &cluster_name).await?)
+            })
+        })
+    }
+
+    /// Restore a `ClusterCNI` spec from a snapshot (or delete it when
+    /// `snapshot_spec_json` is `None`).
+    #[pyo3(signature = (cluster_name, snapshot_spec_json=None))]
+    fn restore_cluster_cni(
+        &self,
+        py: Python<'_>,
+        cluster_name: String,
+        snapshot_spec_json: Option<String>,
+    ) -> PyResult<()> {
+        Python::detach(py, || {
+            get_runtime().block_on(async {
+                cni::restore_cluster_cni(
+                    &self.client,
+                    &self.namespace,
+                    &cluster_name,
+                    snapshot_spec_json.as_deref(),
+                )
+                .await?;
+                Ok(())
+            })
+        })
+    }
+
+    /// Reconcile an existing `ClusterCNI` (no-op if none exists) to keep
+    /// Cilium's single-node `operator.replicas` aligned after nodegroup changes.
+    #[pyo3(signature = (cluster_name, is_single_node=false))]
+    fn reconcile_existing_cluster_cni(
+        &self,
+        py: Python<'_>,
+        cluster_name: String,
+        is_single_node: bool,
+    ) -> PyResult<()> {
+        Python::detach(py, || {
+            get_runtime().block_on(async {
+                cni::reconcile_existing_cluster_cni(
+                    &self.client,
+                    &self.namespace,
+                    &cluster_name,
+                    is_single_node,
+                )
+                .await?;
+                Ok(())
+            })
+        })
     }
 
     fn delete_cluster(&self, py: Python<'_>, cluster: Py<PyAny>) -> PyResult<()> {
         let cluster: magnum::Cluster = cluster.extract(py)?;
 
+        self.delete_cluster_cni(py, &cluster)?;
         self.delete_cloud_provider_cluster_resource_set(py, &cluster)?;
         self.delete_legacy_cluster_resource_set(py, &cluster)?;
 
         Ok(())
+    }
+
+    /// Return the evaluated `ClusterCNI` status summary for `cluster_name`, or
+    /// `None` when no `ClusterCNI` exists (for example on legacy clusters).
+    fn get_cluster_cni_status(
+        &self,
+        py: Python<'_>,
+        cluster_name: String,
+    ) -> PyResult<Option<Py<PyAny>>> {
+        let summary = Python::detach(py, || {
+            get_runtime().block_on(async {
+                cni::get_cluster_cni_status(&self.client, &self.namespace, &cluster_name).await
+            })
+        })?;
+
+        summary
+            .map(|s| pythonize::pythonize(py, &s).map(|d| d.unbind()))
+            .transpose()
+            .map_err(Into::into)
     }
 
     /// Remove `failureDomain: ""` (invalid since Cluster API v1.10) from all

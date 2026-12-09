@@ -80,6 +80,18 @@ class InvalidKubeTag(exception.InvalidParameterValue):
     )
 
 
+class InvalidCNITag(exception.InvalidParameterValue):
+    message = _(
+        "Invalid '%(label)s' label. "
+        "Got '%(value)s'; expected MAJOR.MINOR or MAJOR.MINOR.PATCH "
+        "(with optional leading 'v'), such as 1.19 or v3.31.7."
+    )
+
+
+class ClusterCNIPreflightFailed(exception.NotSupported):
+    message = _("Cluster CNI preflight check failed. %(reason)s")
+
+
 class MachineInvalidName(exception.InvalidName):
     message = _("Expected a lowercase RFC 1123 subdomain name, got %(name)s.")
 

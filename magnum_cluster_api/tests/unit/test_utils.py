@@ -849,6 +849,108 @@ def test_validate_network_driver_unsupported(network_driver):
 
 
 @pytest.mark.parametrize(
+    "network_driver,labels,expected",
+    [
+        ("cilium", None, None),
+        ("cilium", {}, None),
+        ("cilium", {"cilium_tag": None}, None),
+        ("cilium", {"cilium_tag": ""}, None),
+        ("cilium", {"cilium_tag": "   "}, None),
+        ("cilium", {"cilium_tag": "1.19"}, "1.19"),
+        ("cilium", {"cilium_tag": "v1.19.11"}, "v1.19.11"),
+        ("calico", {"calico_tag": "3.31"}, "3.31"),
+        ("calico", {"calico_tag": "v3.31.7"}, "v3.31.7"),
+        # Unrelated driver's tag or unknown driver is ignored here
+        ("cilium", {"calico_tag": "not-a-version"}, None),
+        ("flannel", {"cilium_tag": "not-a-version"}, None),
+        (None, {"cilium_tag": "not-a-version"}, None),
+    ],
+)
+def test_validate_cni_tag_valid(network_driver, labels, expected):
+    assert utils.validate_cni_tag(network_driver, labels) == expected
+
+
+@pytest.mark.parametrize(
+    "network_driver,tag_key",
+    [("cilium", "cilium_tag"), ("calico", "calico_tag")],
+)
+@pytest.mark.parametrize(
+    "bad_value",
+    ["latest", "1", "1.2.3.4", "v1.18.0-rc1", "vv1.18", "1..18", 0, False, 1.19],
+)
+def test_validate_cni_tag_invalid(network_driver, tag_key, bad_value):
+    with pytest.raises(exceptions.InvalidCNITag) as exc_info:
+        utils.validate_cni_tag(network_driver, {tag_key: bad_value})
+    assert exc_info.value.code == 400
+    assert str(exc_info.value).split(".", 1)[0] == f"Invalid '{tag_key}' label"
+
+
+def test_validate_cluster_rejects_invalid_cni_tag(mocker):
+    ctx = mocker.Mock()
+    cluster = mock.Mock()
+    cluster.cluster_template.network_driver = "cilium"
+    cluster.labels = {"kube_tag": "v1.33.12", "cilium_tag": "latest"}
+    cluster.master_count = 1
+    cluster.fixed_network = None
+    cluster.fixed_subnet = None
+
+    with pytest.raises(exceptions.InvalidCNITag) as exc_info:
+        utils.validate_cluster(ctx, cluster, master_count=1)
+    assert exc_info.value.code == 400
+
+
+def test_validate_cluster_upgrade_cni_rules():
+    cluster = mock.Mock()
+    cluster.cluster_template = mock.Mock(
+        network_driver="cilium", labels={"kube_tag": "v1.33.12", "cilium_tag": "1.18"}
+    )
+    cluster.labels = {"kube_tag": "v1.33.12", "cilium_tag": "1.18"}
+
+    # Switching CNI driver is rejected with HTTP 400 NotSupported
+    calico_ct = mock.Mock(network_driver="calico", labels={"kube_tag": "v1.34.8"})
+    with pytest.raises(exception.NotSupported) as exc_info:
+        utils.validate_cluster_upgrade(cluster, calico_ct)
+    assert exc_info.value.code == 400
+
+    # Malformed tag on target template is rejected with HTTP 400 InvalidCNITag
+    bad_target_ct = mock.Mock(
+        network_driver="cilium",
+        labels={"kube_tag": "v1.34.8", "cilium_tag": "1.19.0-rc1"},
+    )
+    with pytest.raises(exceptions.InvalidCNITag) as exc_info:
+        utils.validate_cluster_upgrade(cluster, bad_target_ct)
+    assert exc_info.value.code == 400
+
+    # Upgrading to auto-managed template clears inherited pin cleanly
+    auto_ct = mock.Mock(network_driver="cilium", labels={"kube_tag": "v1.34.8"})
+    updated = utils.validate_cluster_upgrade(cluster, auto_ct)
+    assert updated == {"kube_tag": "v1.34.8"}
+
+    # Invalid explicit cluster-level pin that survives upgrade is rejected
+    cluster.cluster_template = mock.Mock(
+        network_driver="cilium", labels={"kube_tag": "v1.33.12"}
+    )
+    cluster.labels = {"kube_tag": "v1.33.12", "cilium_tag": "invalid-pin"}
+    with pytest.raises(exceptions.InvalidCNITag):
+        utils.validate_cluster_upgrade(cluster, auto_ct)
+
+    # Explicit empty string on target template clears the invalid cluster pin
+    clear_ct = mock.Mock(
+        network_driver="cilium", labels={"kube_tag": "v1.34.8", "cilium_tag": ""}
+    )
+    assert utils.validate_cluster_upgrade(cluster, clear_ct) == {"kube_tag": "v1.34.8"}
+
+    # Explicit valid pin on target template overrides the invalid cluster pin
+    pin_ct = mock.Mock(
+        network_driver="cilium", labels={"kube_tag": "v1.34.8", "cilium_tag": "1.19"}
+    )
+    assert utils.validate_cluster_upgrade(cluster, pin_ct) == {
+        "kube_tag": "v1.34.8",
+        "cilium_tag": "1.19",
+    }
+
+
+@pytest.mark.parametrize(
     "kube_tag", ["v1.31.0", "v1.35.5", "v1.36.0-rc.1", "v1.31.0+k3s1"]
 )
 def test_validate_kube_tag_present(kube_tag):
