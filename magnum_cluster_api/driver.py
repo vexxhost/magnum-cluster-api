@@ -40,6 +40,19 @@ LOG = logging.getLogger(__name__)
 CNI_HOOK_FAILURE_GRACE_SECONDS = 30
 
 
+def _upgraded_flavor_id(current_flavor_id, old_default, new_default):
+    """
+    Return the flavor to use after upgrading to a new cluster template.
+
+    Only values that inherited the previous template default follow the new
+    template default.  Explicit overrides (set at cluster or node group creation)
+    are preserved, and a template that omits the flavor keeps the current value.
+    """
+    if new_default and current_flavor_id == old_default:
+        return new_default
+    return current_flavor_id
+
+
 def cluster_lock_wrapper(func):
     def wrapper(*args, **kwargs):
         cluster = args[2]  # Assuming cluster is the second argument
@@ -652,6 +665,10 @@ class BaseDriver(driver.Driver):
         Upgrade a cluster to a new version of Kubernetes.
 
         The only label that we change during the upgrade is the `kube_tag` label.
+        Flavors that inherited the current ClusterTemplate's defaults are moved to
+        the target ClusterTemplate's flavors so Cluster API can roll existing nodes
+        onto them.  Explicit cluster or node group flavor overrides are preserved,
+        and flavor changes are reverted if the topology update is not applied.
 
         Historically, the upgrade cluster has been a "hammer" that was used to sync the
         Kubernetes Cluster API objects with the Magnum objects.  However, by doing this,
@@ -677,6 +694,17 @@ class BaseDriver(driver.Driver):
 
         old_template_id = cluster.cluster_template_id
         old_labels = dict(cluster.labels or {})
+        old_master_flavor_id = cluster.master_flavor_id
+        old_flavor_id = cluster.flavor_id
+
+        old_default_flavors = {
+            "master": getattr(old_template, "master_flavor_id", None),
+            "worker": getattr(old_template, "flavor_id", None),
+        }
+        new_default_flavors = {
+            "master": cluster_template.master_flavor_id,
+            "worker": cluster_template.flavor_id,
+        }
 
         cluster.cluster_template_id = cluster_template.uuid
         cluster.cluster_template = cluster_template
@@ -685,10 +713,21 @@ class BaseDriver(driver.Driver):
         # Reassigning `cluster.labels` (rather than mutating in place) ensures
         # oslo_versionedobjects marks `labels` dirty so Magnum persists it.
         cluster.labels = updated_labels
+        cluster.master_flavor_id = _upgraded_flavor_id(
+            cluster.master_flavor_id,
+            old_default_flavors["master"],
+            new_default_flavors["master"],
+        )
+        cluster.flavor_id = _upgraded_flavor_id(
+            cluster.flavor_id,
+            old_default_flavors["worker"],
+            new_default_flavors["worker"],
+        )
 
         nodegroups = list(cluster.nodegroups)
         nodegroup_snapshots = [
-            (ng, ng.status, ng.image_id, dict(ng.labels or {})) for ng in nodegroups
+            (ng, ng.status, ng.image_id, ng.flavor_id, dict(ng.labels or {}))
+            for ng in nodegroups
         ]
         mutated_nodegroups = []
         is_single_node = self._is_single_node(nodegroups)
@@ -706,14 +745,21 @@ class BaseDriver(driver.Driver):
             except magnum_cluster_api.CniValidationError as err:
                 raise exceptions.ClusterCNIPreflightFailed(reason=str(err)) from err
 
-            for ng, orig_status, orig_image_id, orig_labels in nodegroup_snapshots:
+            for snapshot in nodegroup_snapshots:
+                ng, _, _, orig_flavor_id, orig_labels = snapshot
+                role = "master" if ng.role == "master" else "worker"
                 ng.status = fields.ClusterStatus.UPDATE_IN_PROGRESS
                 ng.image_id = cluster_template.image_id
+                ng.flavor_id = _upgraded_flavor_id(
+                    orig_flavor_id,
+                    old_default_flavors[role],
+                    new_default_flavors[role],
+                )
                 ng_labels = dict(orig_labels)
                 ng_labels["kube_tag"] = cluster_template.labels["kube_tag"]
                 ng.labels = ng_labels
                 ng.save()
-                mutated_nodegroups.append((ng, orig_status, orig_image_id, orig_labels))
+                mutated_nodegroups.append(snapshot)
 
             # Build and validate the CAPI Cluster manifest (OpenStack lookups,
             # immutable-field resolution, and CAPI validating webhook dry-run)
@@ -762,9 +808,17 @@ class BaseDriver(driver.Driver):
             if old_template is not None:
                 cluster.cluster_template = old_template
             cluster.labels = old_labels
+            cluster.master_flavor_id = old_master_flavor_id
+            cluster.flavor_id = old_flavor_id
             if hasattr(cluster, "obj_reset_changes"):
                 cluster.obj_reset_changes(
-                    ["cluster_template_id", "cluster_template", "labels"],
+                    [
+                        "cluster_template_id",
+                        "cluster_template",
+                        "labels",
+                        "master_flavor_id",
+                        "flavor_id",
+                    ],
                     recursive=True,
                 )
             if cni_mutated:
@@ -776,10 +830,17 @@ class BaseDriver(driver.Driver):
                         cluster.uuid,
                         exc_info=True,
                     )
-            for ng, orig_status, orig_image_id, orig_labels in mutated_nodegroups:
+            for (
+                ng,
+                orig_status,
+                orig_image_id,
+                orig_flavor_id,
+                orig_labels,
+            ) in mutated_nodegroups:
                 try:
                     ng.status = orig_status
                     ng.image_id = orig_image_id
+                    ng.flavor_id = orig_flavor_id
                     ng.labels = orig_labels
                     ng.save()
                 except Exception:
