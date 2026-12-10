@@ -1654,6 +1654,7 @@ def test_is_single_node_excludes_deleting_nodegroups(mocker):
 @pytest.mark.parametrize(
     "auto_healing_enabled", [True, False], ids=lambda x: f"auto_healing_enabled={x}"
 )
+@pytest.mark.usefixtures("mock_get_server_group")
 class TestDriver:
     @pytest.fixture(autouse=True)
     def setup(
