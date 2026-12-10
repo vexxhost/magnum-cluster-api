@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.40.0](https://github.com/vexxhost/magnum-cluster-api/compare/v0.39.0...v0.40.0) (2026-12-08)
+
+
+### Features
+
+* **cinder-csi:** expose topology and volumeBindingMode as cluster labels ([#1049](https://github.com/vexxhost/magnum-cluster-api/issues/1049)) ([8345959](https://github.com/vexxhost/magnum-cluster-api/commit/8345959931ba784aedee52dfdc7fdc54501bb04e))
+* implement Magnum API-level driver validation hooks ([#1180](https://github.com/vexxhost/magnum-cluster-api/issues/1180)) ([e0fcced](https://github.com/vexxhost/magnum-cluster-api/commit/e0fcced788139eef622ac56de1f5c1fa6d6bb734)), closes [#821](https://github.com/vexxhost/magnum-cluster-api/issues/821)
+
 ## [0.39.0](https://github.com/vexxhost/magnum-cluster-api/compare/v0.38.2...v0.39.0) (2026-10-29)
 
 

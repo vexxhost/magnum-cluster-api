@@ -71,6 +71,10 @@ class TestDriver:
     def test_default_node_group(self):
         self._assert_machine_deployments_for_node_groups(*self.cluster.nodegroups)
 
+    def test_cluster_cni_created(self):
+        cni = objects.ClusterCNI.for_magnum_cluster(self.api, self.cluster)
+        assert cni.obj["spec"]["type"] == self.cluster.cluster_template.network_driver
+
     def _create_node_group(self, context, driver, node_group_name, cluster_template):
         new_node_group = utils.get_test_nodegroup(
             context,
@@ -107,7 +111,10 @@ class TestDriver:
         cluster_resource = objects.Cluster.for_magnum_cluster(self.api, self.cluster)
         assert cluster_resource.observed_generation != current_observed_generation
 
-        self.cluster.save.assert_called_once()
+        cni = objects.ClusterCNI.for_magnum_cluster(self.api, self.cluster)
+        assert cni.obj["spec"]["type"] == self.cluster.cluster_template.network_driver
+
+        self.cluster.save.assert_not_called()
 
     def test_upgrade_cluster_to_same_version(
         self, kube_tag, context, ubuntu_driver, cluster_template

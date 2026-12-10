@@ -26,8 +26,7 @@ from magnum_cluster_api import image_utils
 @pytest.mark.parametrize(
     "glob_path",
     [
-        "calico/*.yaml",
-        "csi/*.yaml",
+        "nfs-csi/*.yaml",
     ],
 )
 def test_update_manifest_images(glob_path):

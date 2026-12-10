@@ -1,6 +1,6 @@
 [package]
 name = "magnum-cluster-api"
-version = "0.39.0"
+version = "0.40.0"
 edition = "2021"
 rust-version = "1.95"
 
@@ -41,6 +41,7 @@ serde = "1.0.218"
 serde_json = "1.0.138"
 serde_plain = "1.0.2"
 serde_yaml = "0.9.34"
+strum = { version = "0.27", features = ["derive"] }
 thiserror = "2.0.11"
 tokio = { version = "1.43.0", features = ["macros", "rt-multi-thread"] }
 typed-builder = "0.23.0"
