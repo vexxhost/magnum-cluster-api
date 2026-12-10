@@ -1948,6 +1948,124 @@ class TestDriver:
             self.cluster, is_single_node=False
         )
 
+    def test_create_cluster_rejects_config_profile_label_override(
+        self,
+        context,
+        ubuntu_driver,
+        cluster_template,
+        mocker,
+    ):
+        cluster_template.labels = {
+            "kube_tag": "v1.34.3",
+            "config_profile": "profile-template",
+        }
+        self.cluster.labels = {
+            "kube_tag": "v1.34.3",
+            "config_profile": "profile-user",
+        }
+        mocker.patch(
+            "magnum_cluster_api.utils.generate_cluster_api_name",
+            return_value="kube-test",
+        )
+
+        with pytest.raises(magnum_exception.Invalid):
+            ubuntu_driver.create_cluster(context, self.cluster, 60)
+
+    def test_create_cluster_persists_template_config_profile_labels(
+        self,
+        context,
+        ubuntu_driver,
+        cluster_template,
+        mock_validate_cluster,
+        mocker,
+    ):
+        cluster_template.labels = {
+            "kube_tag": "v1.34.3",
+            "config_profile": "profile-template",
+            "nodegroup_config_profile_set": "layout-template",
+        }
+        self.cluster.labels = {
+            "kube_tag": "v1.34.3",
+        }
+        mocker.patch.object(ubuntu_driver, "_create_cluster")
+        mocker.patch(
+            "magnum_cluster_api.utils.generate_cluster_api_name",
+            return_value="kube-test",
+        )
+        ubuntu_driver.rust_driver = mock.Mock()
+
+        ubuntu_driver.create_cluster(context, self.cluster, 60)
+
+        assert self.cluster.labels["config_profile"] == "profile-template"
+        assert self.cluster.labels["nodegroup_config_profile_set"] == "layout-template"
+        self.cluster.save.assert_called_once()
+
+    def test_resize_cluster_validates_profiles_with_kubernetes_api(
+        self,
+        context,
+        ubuntu_driver,
+        mocker,
+    ):
+        validate_cluster = mocker.patch("magnum_cluster_api.utils.validate_cluster")
+        update_nodegroup = mocker.patch.object(ubuntu_driver, "_update_nodegroup")
+        resize_manager = mock.Mock()
+
+        ubuntu_driver.resize_cluster(
+            context,
+            self.cluster,
+            resize_manager,
+            self.node_group.node_count,
+            [],
+            self.node_group,
+        )
+
+        validate_cluster.assert_called_once_with(
+            context,
+            self.cluster,
+            validate_cni_tag_label=False,
+            api=ubuntu_driver.k8s_api,
+        )
+        update_nodegroup.assert_called_once_with(context, self.cluster, self.node_group)
+
+    def test_upgrade_cluster_persists_kubelet_selector_labels(
+        self,
+        context,
+        requests_mock,
+        ubuntu_driver,
+        cluster_template,
+        mock_validate_cluster,
+        mock_rust_driver,
+        mocker,
+    ):
+        ubuntu_driver._kube_client = mock.MagicMock()
+        mocker.patch("magnum_cluster_api.utils._validate_config_profile_label_values")
+        mocker.patch("magnum_cluster_api.resources.apply_cluster_from_magnum_cluster")
+        mocker.patch(
+            "magnum_cluster_api.resources.Cluster"
+        ).return_value.get_object.return_value = {}
+
+        self.cluster.cluster_template_id = "old-template"
+        self.cluster.labels = {
+            "kube_tag": "v1.34.3",
+            "config_profile": "profile-standard",
+            "nodegroup_config_profile_set": "old-layout",
+        }
+        cluster_template.uuid = "new-template"
+        cluster_template.labels = {
+            "kube_tag": "v1.34.3",
+            "config_profile": "profile-upgrade",
+        }
+
+        ubuntu_driver.upgrade_cluster(
+            context, self.cluster, cluster_template, None, None
+        )
+
+        assert self.cluster.cluster_template_id == "new-template"
+        assert self.cluster.labels["config_profile"] == "profile-upgrade"
+        assert "nodegroup_config_profile_set" not in self.cluster.labels
+        assert "labels" in self.cluster.obj_what_changed()
+        self.cluster.save.assert_not_called()
+
     def setup_node_group_tests(self, rsps, before, after=None):
         rsps.add(
             self._response_for_cluster_with_machine_deployments(*before),
@@ -2628,6 +2746,7 @@ def test_create_cluster_validates_before_saving_stack_id(mocker):
     mock_gen_name = mocker.patch("magnum_cluster_api.utils.generate_cluster_api_name")
     cluster = mocker.Mock()
     cluster.cluster_template.network_driver = "calico"
+    cluster.cluster_template.labels = {}
     cluster.labels = {}
     cluster.master_count = 1
     cluster.fixed_network = None
