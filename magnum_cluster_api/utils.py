@@ -24,6 +24,7 @@ import time
 import typing
 
 import pykube  # type: ignore
+import semver
 import shortuuid
 import yaml
 from magnum import objects as magnum_objects  # type: ignore
@@ -41,7 +42,7 @@ from tenacity import retry, retry_if_exception_type
 
 from magnum_cluster_api import clients
 from magnum_cluster_api import exceptions as mcapi_exceptions
-from magnum_cluster_api import image_utils, images, objects
+from magnum_cluster_api import image_utils, images, magnum_cluster_api, objects
 from magnum_cluster_api.cache import ServerGroupCache
 
 AVAILABLE_OPERATING_SYSTEMS = ["ubuntu", "debian", "flatcar", "rockylinux"]
@@ -380,7 +381,7 @@ def get_node_group_max_node_count(
         return get_node_group_label_as_int(
             node_group,
             "max_node_count",
-            node_group.min_node_count + 1,
+            (node_group.min_node_count or 0) + 1,
         )
     return node_group.max_node_count
 
@@ -390,7 +391,7 @@ def get_node_group_label_as_bool(
     key: str,
     default: bool,
 ) -> bool:
-    value = node_group.labels.get(key, default)
+    value = (node_group.labels or {}).get(key, default)
     return strutils.bool_from_string(value, strict=True)
 
 
@@ -399,21 +400,21 @@ def get_node_group_label_as_int(
     key: str,
     default: int,
 ) -> int:
-    value = node_group.labels.get(key, str(default))
+    value = (node_group.labels or {}).get(key, str(default))
     return strutils.validate_integer(value, key)
 
 
 def get_cluster_label_as_int(
     cluster: magnum_objects.Cluster, key: str, default: int
 ) -> int:
-    value = cluster.labels.get(key, default)
+    value = (cluster.labels or {}).get(key, default)
     return strutils.validate_integer(value, key)
 
 
 def get_cluster_label_as_bool(
     cluster: magnum_objects.Cluster, key: str, default: bool
 ) -> bool:
-    value = cluster.labels.get(key, default)
+    value = (cluster.labels or {}).get(key, default)
     return strutils.bool_from_string(value, strict=True)
 
 
@@ -441,13 +442,19 @@ def validate_config_profile_labels(
     api: pykube.HTTPClient | None = None,
     namespace: str = "magnum-system",
 ) -> None:
+    _validate_config_profile_label_values(cluster.labels or {}, api, namespace)
+
+
+def _validate_config_profile_label_values(
+    labels: dict, api: pykube.HTTPClient | None, namespace: str
+) -> None:
     get_config_profile_defaults(
-        cluster.labels.get("config_profile", ""),
+        labels.get("config_profile", ""),
         api,
         namespace,
     )
     get_nodegroup_config_profile_set(
-        cluster.labels.get("nodegroup_config_profile_set", ""),
+        labels.get("nodegroup_config_profile_set", ""),
         api,
         namespace,
     )
@@ -1068,20 +1075,138 @@ def lookup_image(cli: clients.OpenStackClients, image_ref: str) -> dict:
     return attr_validator.validate_image(cli, image_ref)
 
 
+def validate_network_driver(network_driver: str | None):
+    if (
+        not isinstance(network_driver, str)
+        or magnum_cluster_api.cni_tag_label(network_driver) is None
+    ):
+        raise mcapi_exceptions.UnsupportedCNI(network_driver=network_driver)
+
+
+def validate_cni_tag(network_driver: str | None, labels: dict | None) -> str | None:
+    if not isinstance(network_driver, str):
+        return None
+    tag_key = magnum_cluster_api.cni_tag_label(network_driver)
+    if tag_key is None:
+        return None
+    raw_value = (labels or {}).get(tag_key)
+    if raw_value is None:
+        return None
+    if not isinstance(raw_value, str):
+        raise mcapi_exceptions.InvalidCNITag(label=tag_key, value=raw_value)
+    try:
+        return magnum_cluster_api.validate_cni_version(network_driver, raw_value)
+    except magnum_cluster_api.CniValidationError as err:
+        raise mcapi_exceptions.InvalidCNITag(label=tag_key, value=raw_value) from err
+
+
+def _stringify_labels(labels: dict | None) -> dict[str, str]:
+    return {k: "" if v is None else str(v) for k, v in (labels or {}).items()}
+
+
+def validate_cluster_upgrade(
+    cluster: magnum_objects.Cluster,
+    cluster_template: magnum_objects.ClusterTemplate,
+    *,
+    api: pykube.HTTPClient | None = None,
+) -> dict[str, str]:
+    validate_kube_tag(cluster_template.labels)
+    validate_network_driver(cluster_template.network_driver)
+
+    old_template = getattr(cluster, "cluster_template", None)
+    old_driver = getattr(old_template, "network_driver", None)
+    if isinstance(old_driver, str) and old_driver != cluster_template.network_driver:
+        raise exception.NotSupported(
+            operation=(
+                f"Changing cluster network_driver during upgrade from "
+                f"{old_driver!r} to {cluster_template.network_driver!r}"
+            )
+        )
+
+    validate_cni_tag(cluster_template.network_driver, cluster_template.labels)
+
+    old_template_labels = getattr(old_template, "labels", None)
+    if not isinstance(old_template_labels, dict):
+        old_template_labels = {}
+    new_template_labels = cluster_template.labels or {}
+    current_labels = cluster.labels or {}
+
+    updated_labels = magnum_cluster_api.sync_cni_labels(
+        cluster_template.network_driver,
+        _stringify_labels(old_template_labels),
+        _stringify_labels(new_template_labels),
+        _stringify_labels(current_labels),
+    )
+
+    tag_key = magnum_cluster_api.cni_tag_label(cluster_template.network_driver)
+    if (
+        tag_key is not None
+        and tag_key not in new_template_labels
+        and tag_key in updated_labels
+        and tag_key in current_labels
+        and not isinstance(current_labels[tag_key], str)
+    ):
+        raise mcapi_exceptions.InvalidCNITag(
+            label=tag_key, value=current_labels[tag_key]
+        )
+    validate_cni_tag(cluster_template.network_driver, updated_labels)
+
+    updated_labels["kube_tag"] = cluster_template.labels["kube_tag"]
+    for label in CONFIG_PROFILE_SELECTOR_LABELS:
+        if label in new_template_labels:
+            updated_labels[label] = new_template_labels[label]
+        else:
+            updated_labels.pop(label, None)
+    _validate_config_profile_label_values(updated_labels, api, "magnum-system")
+    return updated_labels
+
+
+def validate_kube_tag(labels: dict | None, required: bool = True) -> str | None:
+    kube_tag = (labels or {}).get("kube_tag")
+    if kube_tag is None or kube_tag == "":
+        if required:
+            raise mcapi_exceptions.KubeTagRequired()
+        return None
+    if (
+        not isinstance(kube_tag, str)
+        or kube_tag != kube_tag.strip()
+        or not kube_tag.startswith("v")
+    ):
+        raise mcapi_exceptions.InvalidKubeTag(kube_tag=kube_tag)
+    try:
+        semver.VersionInfo.parse(kube_tag[1:])
+    except ValueError:
+        raise mcapi_exceptions.InvalidKubeTag(kube_tag=kube_tag)
+    return kube_tag
+
+
 def validate_cluster(
     ctx: context.RequestContext,
     cluster: magnum_objects.Cluster,
+    master_count: int | None = None,
+    validate_cni_tag_label: bool = True,
+    *,
     api: pykube.HTTPClient | None = None,
 ):
     # Check network driver
-    if cluster.cluster_template.network_driver not in ["cilium", "calico"]:
-        raise mcapi_exceptions.UnsupportedCNI
+    validate_network_driver(cluster.cluster_template.network_driver)
+
+    # Check required kube_tag label
+    validate_kube_tag(cluster.labels)
+
+    # Check optional CNI version override label (skipped on resize so legacy
+    # clusters with custom tags created before ClusterCNI remain resizable)
+    if validate_cni_tag_label:
+        validate_cni_tag(cluster.cluster_template.network_driver, cluster.labels)
 
     validate_config_profile_labels(cluster, api)
 
     # Check master count
-    if (cluster.master_count % 2) == 0:
-        raise mcapi_exceptions.ClusterMasterCountEven
+    effective_master_count = (
+        cluster.master_count if master_count is None else master_count
+    )
+    if (effective_master_count % 2) == 0 or effective_master_count < 1:
+        raise mcapi_exceptions.ClusterMasterCountEven()
 
     # Check if fixed_network exists
     if cluster.fixed_network:
@@ -1110,9 +1235,188 @@ def validate_cluster(
             neutron.get_subnet(ctx, cluster.fixed_subnet, source="name", target="id")
 
 
+def _get_controlplane_server_group_name(cluster: magnum_objects.Cluster) -> str:
+    return cluster.stack_id or cluster.name or "control-plane"
+
+
+def _get_worker_server_group_name(
+    cluster: magnum_objects.Cluster,
+    node_group_name: str,
+) -> str:
+    prefix = cluster.stack_id or cluster.name
+    if prefix:
+        return f"{prefix}-{node_group_name}"
+    return node_group_name
+
+
+def _get_server_group_members_quota_limit(
+    ctx: context.RequestContext,
+    cluster: magnum_objects.Cluster,
+) -> typing.Optional[int]:
+    osc = clients.get_openstack_api(ctx)
+    project_id = (
+        cluster.project_id
+        if ctx.is_admin and cluster.project_id and cluster.project_id != ctx.project_id
+        else None
+    )
+    return osc.get_server_group_members_quota_limit(project_id)
+
+
+def _validate_server_group_members_quota(
+    limit: typing.Optional[int],
+    server_group_name: str,
+    requested: int,
+):
+    if limit is None or limit == -1 or requested <= limit:
+        return
+
+    raise mcapi_exceptions.ServerGroupMembersQuotaExceeded(
+        server_group_name=server_group_name,
+        requested=requested,
+        limit=limit,
+    )
+
+
+def is_auto_scaling_enabled(
+    cluster: magnum_objects.Cluster,
+) -> bool:
+    try:
+        return get_auto_scaling_enabled(cluster)
+    except ValueError as exc:
+        raise exception.InvalidParameterValue(err=str(exc))
+
+
+def _validate_autoscaler_bounds(
+    min_node_count: int,
+    max_node_count: int,
+):
+    if max_node_count < min_node_count:
+        raise exception.InvalidParameterValue(
+            err=(
+                "Label 'max_node_count' (%d) cannot be less than "
+                "'min_node_count' (%d)."
+            )
+            % (max_node_count, min_node_count)
+        )
+
+
+def get_node_group_autoscaler_max_node_count(
+    node_group: magnum_objects.NodeGroup,
+) -> int:
+    min_node_count = node_group.min_node_count or 0
+    if node_group.max_node_count is None:
+        try:
+            max_node_count = strutils.validate_integer(
+                (node_group.labels or {}).get("max_node_count", min_node_count + 1),
+                "max_node_count",
+                min_value=0,
+            )
+        except ValueError as exc:
+            raise exception.InvalidParameterValue(err=str(exc))
+        _validate_autoscaler_bounds(min_node_count, max_node_count)
+        return max_node_count
+    return node_group.max_node_count
+
+
+def get_default_worker_server_group_members(
+    cluster: magnum_objects.Cluster,
+    node_count: int,
+) -> int:
+    if is_auto_scaling_enabled(cluster):
+        labels = cluster.labels or {}
+        try:
+            min_node_count = strutils.validate_integer(
+                labels.get("min_node_count", 0),
+                "min_node_count",
+                min_value=0,
+            )
+            max_node_count = strutils.validate_integer(
+                labels.get("max_node_count", min_node_count + 1),
+                "max_node_count",
+                min_value=0,
+            )
+        except ValueError as exc:
+            raise exception.InvalidParameterValue(err=str(exc))
+        _validate_autoscaler_bounds(min_node_count, max_node_count)
+        return max_node_count
+    return node_count
+
+
+def get_node_group_server_group_members(
+    cluster: magnum_objects.Cluster,
+    node_group: magnum_objects.NodeGroup,
+) -> int:
+    if is_auto_scaling_enabled(cluster):
+        return get_node_group_autoscaler_max_node_count(node_group)
+    return node_group.node_count
+
+
+def validate_cluster_server_group_members_quota(
+    ctx: context.RequestContext,
+    cluster: magnum_objects.Cluster,
+    master_count: int | None = None,
+    node_count: int | None = None,
+):
+    effective_master_count = (
+        cluster.master_count if master_count is None else master_count
+    )
+    requested_workers = (
+        get_default_worker_server_group_members(cluster, node_count)
+        if node_count is not None
+        else None
+    )
+
+    limit = _get_server_group_members_quota_limit(ctx, cluster)
+    _validate_server_group_members_quota(
+        limit=limit,
+        server_group_name=_get_controlplane_server_group_name(cluster),
+        requested=effective_master_count,
+    )
+
+    if requested_workers is not None:
+        _validate_server_group_members_quota(
+            limit=limit,
+            server_group_name=_get_worker_server_group_name(cluster, "default-worker"),
+            requested=requested_workers,
+        )
+
+
+def validate_controlplane_server_group_members_quota(
+    ctx: context.RequestContext,
+    cluster: magnum_objects.Cluster,
+    requested: typing.Optional[int] = None,
+):
+    if requested is None:
+        requested = cluster.master_count
+
+    limit = _get_server_group_members_quota_limit(ctx, cluster)
+    _validate_server_group_members_quota(
+        limit=limit,
+        server_group_name=_get_controlplane_server_group_name(cluster),
+        requested=requested,
+    )
+
+
+def validate_nodegroup_server_group_members_quota(
+    ctx: context.RequestContext,
+    cluster: magnum_objects.Cluster,
+    node_group: magnum_objects.NodeGroup,
+    requested: typing.Optional[int] = None,
+):
+    if requested is None:
+        requested = get_node_group_server_group_members(cluster, node_group)
+
+    limit = _get_server_group_members_quota_limit(ctx, cluster)
+    _validate_server_group_members_quota(
+        limit=limit,
+        server_group_name=_get_worker_server_group_name(cluster, node_group.name),
+        requested=requested,
+    )
+
+
 def validate_nodegroup_name(nodegroup: magnum_objects.NodeGroup):
     # Machine requires a lowercase RFC 1123 subdomain name.
-    rgx = "[a-z0-9]([-a-z0-9]*[a-z0-9])?(.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*"
+    rgx = r"[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*"
     if re.fullmatch(rgx, nodegroup.name) is None:
         raise mcapi_exceptions.MachineInvalidName(name=nodegroup.name)
 

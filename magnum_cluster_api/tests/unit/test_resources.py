@@ -390,3 +390,52 @@ class TestCloudProviderClusterResourcesSecretVolumeBindingMode:
     def test_unknown_label_value_falls_back_to_immediate(self):
         sc = self._get_storage_class({"cinder_csi_volume_binding_mode": "Delayed"})
         assert sc["volumeBindingMode"] == "Immediate"
+
+
+@pytest.mark.parametrize("network_driver", ["calico", "cilium"])
+def test_legacy_cluster_resources_secret_omits_cni_manifests(
+    context, mocker, network_driver
+):
+    cluster = utils.get_test_cluster(context, labels={"keystone_auth_enabled": "false"})
+    cluster.cluster_template = utils.get_test_cluster_template(
+        context, network_driver=network_driver
+    )
+
+    mocker.patch(
+        "magnum_cluster_api.integrations.manila.is_enabled", return_value=False
+    )
+    mocker.patch(
+        "magnum_cluster_api.utils.generate_cloud_controller_manager_config",
+        return_value="cloud-config",
+    )
+    mocker.patch("magnum.common.utils.get_openstack_ca", return_value="")
+    mocker.patch("magnum_cluster_api.clients.get_openstack_api")
+
+    secret = resources.LegacyClusterResourcesSecret(
+        context,
+        mock.MagicMock(),
+        mock.MagicMock(),
+        cluster,
+    )
+    obj = secret.get_object()
+    string_data = obj["stringData"]
+
+    assert "cloud-config-secret.yaml" in string_data
+    assert "calico.yml" not in string_data
+    assert "cilium.yaml" not in string_data
+
+
+def test_cluster_resource_labels_omit_legacy_cni_label(context):
+    cluster = utils.get_test_cluster(context, labels={})
+    cluster.cluster_template = utils.get_test_cluster_template(
+        context, network_driver="calico"
+    )
+    capi_cluster = resources.Cluster(
+        context,
+        mock.MagicMock(),
+        mock.MagicMock(),
+        cluster,
+        rust_driver=mock.MagicMock(),
+    )
+
+    assert capi_cluster.labels == {"cluster-uuid": cluster.uuid}

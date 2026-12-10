@@ -4,7 +4,7 @@ use crate::{
 };
 use backon::{ExponentialBuilder, Retryable};
 use kube::{
-    api::{Api, DynamicObject, GroupVersionKind},
+    api::{Api, DynamicObject, GroupVersionKind, PostParams},
     core::{gvk::ParseGroupVersionError, GroupVersion},
     Client,
 };
@@ -69,16 +69,21 @@ impl KubeClient {
         })
     }
 
-    #[pyo3(signature = (namespace, name, manifest))]
+    #[pyo3(signature = (namespace, name, manifest, dry_run=false))]
     fn update_cluster(
         &self,
         py: Python<'_>,
         namespace: String,
         name: String,
         manifest: &Bound<'_, PyDict>,
+        dry_run: bool,
     ) -> PyResult<()> {
         let object: Cluster = pythonize::depythonize(manifest)?;
         let api: Api<Cluster> = Api::namespaced(self.client.clone(), &namespace);
+        let post_params = PostParams {
+            dry_run,
+            ..Default::default()
+        };
 
         Python::detach(py, || {
             get_runtime().block_on(async {
@@ -90,8 +95,7 @@ impl KubeClient {
                     remote_object.spec.cluster_network = object.spec.cluster_network;
                     remote_object.spec.topology = object.spec.topology;
 
-                    api.replace(&name, &Default::default(), &remote_object)
-                        .await
+                    api.replace(&name, &post_params, &remote_object).await
                 })
                 .retry(ExponentialBuilder::default())
                 .when(|e| matches!(e, kube::Error::Api(api_err) if api_err.code == 409))

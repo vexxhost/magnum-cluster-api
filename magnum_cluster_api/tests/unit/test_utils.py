@@ -31,6 +31,248 @@ from oslotest import base
 from magnum_cluster_api import exceptions, utils
 
 
+def _mock_server_group_members_limit(mocker, limit):
+    osc = mocker.patch("magnum_cluster_api.clients.get_openstack_api").return_value
+    osc.get_server_group_members_quota_limit.return_value = limit
+    return osc
+
+
+def _get_cluster_with_worker(context, worker_count=1):
+    cluster = magnum_test_utils.get_test_cluster(
+        context,
+        name="my-cluster",
+        labels={},
+    )
+    cluster.stack_id = "kube-test"
+
+    worker = magnum_test_utils.get_test_nodegroup(
+        context,
+        name="default-worker",
+        role="worker",
+        node_count=worker_count,
+        labels={},
+    )
+
+    return cluster, worker
+
+
+def test_validate_cluster_server_group_members_quota_api_create_without_nodegroups(
+    context, mocker
+):
+    cluster = magnum_test_utils.get_test_cluster(
+        context,
+        name="my-cluster",
+        labels={},
+    )
+    cluster.stack_id = None
+    mock_ng_list = mocker.patch("magnum.objects.NodeGroup.list")
+    _mock_server_group_members_limit(mocker, 2)
+
+    utils.validate_cluster_server_group_members_quota(
+        context, cluster, master_count=1, node_count=2
+    )
+    mock_ng_list.assert_not_called()
+
+    with pytest.raises(exceptions.ServerGroupMembersQuotaExceeded) as exc:
+        utils.validate_cluster_server_group_members_quota(
+            context, cluster, master_count=3, node_count=1
+        )
+    assert exc.value.code == 400
+    assert str(exc.value).split(".", 1)[0] == "Server group members quota exceeded"
+    assert "my-cluster" in str(exc.value)
+    assert "requested 3" in str(exc.value).lower()
+    assert "None" not in str(exc.value)
+
+    with pytest.raises(exceptions.ServerGroupMembersQuotaExceeded) as exc:
+        utils.validate_cluster_server_group_members_quota(
+            context, cluster, master_count=1, node_count=3
+        )
+    assert exc.value.code == 400
+    assert "my-cluster-default-worker" in str(exc.value)
+    assert "requested 3" in str(exc.value).lower()
+    assert "None" not in str(exc.value)
+    mock_ng_list.assert_not_called()
+
+
+def test_validate_cluster_server_group_members_quota_api_create_autoscaler_labels(
+    context, mocker
+):
+    cluster = magnum_test_utils.get_test_cluster(
+        context,
+        name="my-cluster",
+        labels={"auto_scaling_enabled": "True", "max_node_count": "5"},
+    )
+    cluster.stack_id = None
+    _mock_server_group_members_limit(mocker, 3)
+
+    with pytest.raises(exceptions.ServerGroupMembersQuotaExceeded) as exc:
+        utils.validate_cluster_server_group_members_quota(
+            context, cluster, master_count=1, node_count=1
+        )
+    assert "requested 5" in str(exc.value).lower()
+
+    cluster.labels = {"auto_scaling_enabled": "True", "min_node_count": "4"}
+    with pytest.raises(exceptions.ServerGroupMembersQuotaExceeded) as exc:
+        utils.validate_cluster_server_group_members_quota(
+            context, cluster, master_count=1, node_count=1
+        )
+    assert "requested 5" in str(exc.value).lower()
+
+
+@pytest.mark.parametrize(
+    "labels",
+    [
+        {"auto_scaling_enabled": "True", "max_node_count": "not-an-int"},
+        {"auto_scaling_enabled": "True", "max_node_count": "-1"},
+        {"auto_scaling_enabled": "True", "min_node_count": "-1"},
+        {
+            "auto_scaling_enabled": "True",
+            "min_node_count": "5",
+            "max_node_count": "2",
+        },
+        {"auto_scaling_enabled": "maybe"},
+    ],
+)
+def test_validate_cluster_server_group_members_quota_rejects_invalid_autoscaler_labels(
+    context, mocker, labels
+):
+    cluster = magnum_test_utils.get_test_cluster(
+        context,
+        name="my-cluster",
+        labels=labels,
+    )
+    cluster.stack_id = None
+    mock_get_osc = mocker.patch("magnum_cluster_api.clients.get_openstack_api")
+
+    # Fails with HTTP 400 before calling Nova, even if master_count would exceed quota
+    with pytest.raises(exception.InvalidParameterValue) as exc:
+        utils.validate_cluster_server_group_members_quota(
+            context, cluster, master_count=5, node_count=1
+        )
+    assert exc.value.code == 400
+    mock_get_osc.assert_not_called()
+
+
+def test_validate_cluster_server_group_members_quota_boundaries(context, mocker):
+    cluster = magnum_test_utils.get_test_cluster(
+        context,
+        name="my-cluster",
+        labels={},
+    )
+    cluster.stack_id = None
+
+    # Zero quota allows zero-sized requests and rejects >= 1
+    _mock_server_group_members_limit(mocker, 0)
+    utils.validate_cluster_server_group_members_quota(
+        context, cluster, master_count=0, node_count=0
+    )
+    with pytest.raises(exceptions.ServerGroupMembersQuotaExceeded):
+        utils.validate_cluster_server_group_members_quota(
+            context, cluster, master_count=1, node_count=0
+        )
+
+    # Zero worker nodes with autoscaling still checks autoscaler max
+    cluster.labels = {"auto_scaling_enabled": "True", "max_node_count": "2"}
+    _mock_server_group_members_limit(mocker, 1)
+    with pytest.raises(exceptions.ServerGroupMembersQuotaExceeded) as exc:
+        utils.validate_cluster_server_group_members_quota(
+            context, cluster, master_count=1, node_count=0
+        )
+    assert "requested 2" in str(exc.value).lower()
+
+    # None limit (unset/unknown) is treated as unconstrained
+    _mock_server_group_members_limit(mocker, None)
+    utils.validate_cluster_server_group_members_quota(
+        context, cluster, master_count=3, node_count=10
+    )
+
+
+def test_validate_nodegroup_server_group_members_quota_dotted_name_title(
+    context, mocker
+):
+    cluster, worker = _get_cluster_with_worker(context, worker_count=4)
+    worker.name = "pool.1"
+    _mock_server_group_members_limit(mocker, 2)
+
+    with pytest.raises(exceptions.ServerGroupMembersQuotaExceeded) as exc:
+        utils.validate_nodegroup_server_group_members_quota(context, cluster, worker)
+
+    assert exc.value.code == 400
+    assert str(exc.value).split(".", 1)[0] == "Server group members quota exceeded"
+    assert "kube-test-pool.1" in str(exc.value)
+
+
+def test_validate_nodegroup_server_group_members_quota_uses_autoscaler_max(
+    context, mocker
+):
+    cluster, worker = _get_cluster_with_worker(context, worker_count=1)
+    cluster.labels["auto_scaling_enabled"] = "True"
+    worker.max_node_count = 5
+    _mock_server_group_members_limit(mocker, 3)
+
+    with pytest.raises(exceptions.ServerGroupMembersQuotaExceeded) as exc:
+        utils.validate_nodegroup_server_group_members_quota(context, cluster, worker)
+
+    assert "requested 5" in str(exc.value).lower()
+
+    # When max_node_count is None, inherits labels["max_node_count"] or min_node_count + 1
+    worker.max_node_count = None
+    worker.min_node_count = 1
+    worker.labels = {"max_node_count": "6"}
+    with pytest.raises(exceptions.ServerGroupMembersQuotaExceeded) as exc:
+        utils.validate_nodegroup_server_group_members_quota(context, cluster, worker)
+    assert "requested 6" in str(exc.value).lower()
+
+    worker.labels = {}
+    worker.min_node_count = 4
+    with pytest.raises(exceptions.ServerGroupMembersQuotaExceeded) as exc:
+        utils.validate_nodegroup_server_group_members_quota(context, cluster, worker)
+    assert "requested 5" in str(exc.value).lower()
+
+    # Negative or inverted label values raise HTTP 400 before calling Nova
+    mock_get_osc = mocker.patch("magnum_cluster_api.clients.get_openstack_api")
+    for bad_labels in ({"max_node_count": "-1"}, {"max_node_count": "2"}):
+        worker.labels = bad_labels
+        with pytest.raises(exception.InvalidParameterValue) as exc:
+            utils.validate_nodegroup_server_group_members_quota(
+                context, cluster, worker
+            )
+        assert exc.value.code == 400
+    mock_get_osc.assert_not_called()
+
+
+def test_validate_nodegroup_server_group_members_quota_ignores_unlimited_quota(
+    context, mocker
+):
+    cluster, worker = _get_cluster_with_worker(context, worker_count=100)
+    _mock_server_group_members_limit(mocker, -1)
+
+    utils.validate_nodegroup_server_group_members_quota(context, cluster, worker)
+
+
+def test_validate_controlplane_server_group_members_quota_admin_project_scoping(
+    context, mocker
+):
+    cluster, _worker = _get_cluster_with_worker(context)
+    context.is_admin = True
+
+    # Same-project admin omits tenant_id to avoid Nova's other_project policy check
+    cluster.project_id = context.project_id
+    osc = _mock_server_group_members_limit(mocker, 10)
+    utils.validate_controlplane_server_group_members_quota(
+        context, cluster, requested=1
+    )
+    osc.get_server_group_members_quota_limit.assert_called_once_with(None)
+
+    # Cross-project admin queries the target cluster's project_id
+    osc.reset_mock()
+    cluster.project_id = "other-project-id"
+    utils.validate_controlplane_server_group_members_quota(
+        context, cluster, requested=1
+    )
+    osc.get_server_group_members_quota_limit.assert_called_once_with("other-project-id")
+
+
 def test_generate_cluster_api_name(mocker):
     mock_cluster_exists = mocker.patch("magnum_cluster_api.utils.cluster_exists")
     mock_cluster_exists.return_value = False
@@ -1156,3 +1398,210 @@ def test_tpool_wrap_eventlet_not_imported(mocker):
     sys.modules.pop("eventlet.patcher", None)
 
     assert utils.tpool_wrap(mock.sentinel.obj) is mock.sentinel.obj
+
+
+@pytest.mark.parametrize("network_driver", ["calico", "cilium"])
+def test_validate_network_driver_supported(network_driver):
+    utils.validate_network_driver(network_driver)
+
+
+@pytest.mark.parametrize("network_driver", ["flannel", None, ""])
+def test_validate_network_driver_unsupported(network_driver):
+    with pytest.raises(exceptions.UnsupportedCNI) as exc_info:
+        utils.validate_network_driver(network_driver)
+    assert exc_info.value.code == 400
+
+
+@pytest.mark.parametrize(
+    "network_driver,labels,expected",
+    [
+        ("cilium", None, None),
+        ("cilium", {}, None),
+        ("cilium", {"cilium_tag": None}, None),
+        ("cilium", {"cilium_tag": ""}, None),
+        ("cilium", {"cilium_tag": "   "}, None),
+        ("cilium", {"cilium_tag": "1.19"}, "1.19"),
+        ("cilium", {"cilium_tag": "v1.19.11"}, "v1.19.11"),
+        ("calico", {"calico_tag": "3.31"}, "3.31"),
+        ("calico", {"calico_tag": "v3.31.7"}, "v3.31.7"),
+        # Unrelated driver's tag or unknown driver is ignored here
+        ("cilium", {"calico_tag": "not-a-version"}, None),
+        ("flannel", {"cilium_tag": "not-a-version"}, None),
+        (None, {"cilium_tag": "not-a-version"}, None),
+    ],
+)
+def test_validate_cni_tag_valid(network_driver, labels, expected):
+    assert utils.validate_cni_tag(network_driver, labels) == expected
+
+
+@pytest.mark.parametrize(
+    "network_driver,tag_key",
+    [("cilium", "cilium_tag"), ("calico", "calico_tag")],
+)
+@pytest.mark.parametrize(
+    "bad_value",
+    ["latest", "1", "1.2.3.4", "v1.18.0-rc1", "vv1.18", "1..18", 0, False, 1.19],
+)
+def test_validate_cni_tag_invalid(network_driver, tag_key, bad_value):
+    with pytest.raises(exceptions.InvalidCNITag) as exc_info:
+        utils.validate_cni_tag(network_driver, {tag_key: bad_value})
+    assert exc_info.value.code == 400
+    assert str(exc_info.value).split(".", 1)[0] == f"Invalid '{tag_key}' label"
+
+
+def test_validate_cluster_rejects_invalid_cni_tag(mocker):
+    ctx = mocker.Mock()
+    cluster = mock.Mock()
+    cluster.cluster_template.network_driver = "cilium"
+    cluster.labels = {"kube_tag": "v1.33.12", "cilium_tag": "latest"}
+    cluster.master_count = 1
+    cluster.fixed_network = None
+    cluster.fixed_subnet = None
+
+    with pytest.raises(exceptions.InvalidCNITag) as exc_info:
+        utils.validate_cluster(ctx, cluster, master_count=1)
+    assert exc_info.value.code == 400
+
+
+def test_validate_cluster_upgrade_cni_rules():
+    cluster = mock.Mock()
+    cluster.cluster_template = mock.Mock(
+        network_driver="cilium", labels={"kube_tag": "v1.33.12", "cilium_tag": "1.18"}
+    )
+    cluster.labels = {"kube_tag": "v1.33.12", "cilium_tag": "1.18"}
+
+    # Switching CNI driver is rejected with HTTP 400 NotSupported
+    calico_ct = mock.Mock(network_driver="calico", labels={"kube_tag": "v1.34.8"})
+    with pytest.raises(exception.NotSupported) as exc_info:
+        utils.validate_cluster_upgrade(cluster, calico_ct)
+    assert exc_info.value.code == 400
+
+    # Malformed tag on target template is rejected with HTTP 400 InvalidCNITag
+    bad_target_ct = mock.Mock(
+        network_driver="cilium",
+        labels={"kube_tag": "v1.34.8", "cilium_tag": "1.19.0-rc1"},
+    )
+    with pytest.raises(exceptions.InvalidCNITag) as exc_info:
+        utils.validate_cluster_upgrade(cluster, bad_target_ct)
+    assert exc_info.value.code == 400
+
+    # Upgrading to auto-managed template clears inherited pin cleanly
+    auto_ct = mock.Mock(network_driver="cilium", labels={"kube_tag": "v1.34.8"})
+    updated = utils.validate_cluster_upgrade(cluster, auto_ct)
+    assert updated == {"kube_tag": "v1.34.8"}
+
+    # Invalid explicit cluster-level pin that survives upgrade is rejected
+    cluster.cluster_template = mock.Mock(
+        network_driver="cilium", labels={"kube_tag": "v1.33.12"}
+    )
+    cluster.labels = {"kube_tag": "v1.33.12", "cilium_tag": "invalid-pin"}
+    with pytest.raises(exceptions.InvalidCNITag):
+        utils.validate_cluster_upgrade(cluster, auto_ct)
+
+    # Explicit empty string on target template clears the invalid cluster pin
+    clear_ct = mock.Mock(
+        network_driver="cilium", labels={"kube_tag": "v1.34.8", "cilium_tag": ""}
+    )
+    assert utils.validate_cluster_upgrade(cluster, clear_ct) == {"kube_tag": "v1.34.8"}
+
+    # Explicit valid pin on target template overrides the invalid cluster pin
+    pin_ct = mock.Mock(
+        network_driver="cilium", labels={"kube_tag": "v1.34.8", "cilium_tag": "1.19"}
+    )
+    assert utils.validate_cluster_upgrade(cluster, pin_ct) == {
+        "kube_tag": "v1.34.8",
+        "cilium_tag": "1.19",
+    }
+
+
+@pytest.mark.parametrize(
+    "kube_tag", ["v1.31.0", "v1.35.5", "v1.36.0-rc.1", "v1.31.0+k3s1"]
+)
+def test_validate_kube_tag_present(kube_tag):
+    assert utils.validate_kube_tag({"kube_tag": kube_tag}) == kube_tag
+
+
+@pytest.mark.parametrize("labels", [None, {}, {"kube_tag": ""}, {"kube_tag": None}])
+def test_validate_kube_tag_missing(labels):
+    with pytest.raises(exceptions.KubeTagRequired) as exc_info:
+        utils.validate_kube_tag(labels)
+    assert exc_info.value.code == 400
+    assert (
+        str(exc_info.value).split(".", 1)[0] == "Cluster label 'kube_tag' is required"
+    )
+    assert utils.validate_kube_tag(labels, required=False) is None
+
+
+@pytest.mark.parametrize(
+    "kube_tag",
+    [
+        "1.31.0",
+        "v1.31",
+        "not-a-semver",
+        "vfoo",
+        " ",
+        " v1.31.0",
+        "v1.31.0\n",
+        0,
+        False,
+        123,
+    ],
+)
+def test_validate_kube_tag_invalid(kube_tag):
+    with pytest.raises(exceptions.InvalidKubeTag) as exc_info:
+        utils.validate_kube_tag({"kube_tag": kube_tag})
+    assert exc_info.value.code == 400
+    assert str(exc_info.value).split(".", 1)[0] == "Invalid 'kube_tag' label"
+    with pytest.raises(exceptions.InvalidKubeTag):
+        utils.validate_kube_tag({"kube_tag": kube_tag}, required=False)
+
+
+def test_validate_cluster_uses_explicit_master_count(mocker):
+    ctx = mocker.Mock()
+    cluster = mock.Mock()
+    cluster.cluster_template.network_driver = "calico"
+    cluster.labels = {"kube_tag": "v1.31.0"}
+    cluster.master_count = 0
+    cluster.fixed_network = None
+    cluster.fixed_subnet = None
+
+    utils.validate_cluster(ctx, cluster, master_count=3)
+
+    for bad_count in (0, -1, 2):
+        with pytest.raises(exceptions.ClusterMasterCountEven) as exc_info:
+            utils.validate_cluster(ctx, cluster, master_count=bad_count)
+        assert exc_info.value.code == 400
+
+    cluster.master_count = 1
+    utils.validate_cluster(ctx, cluster)
+
+
+def test_validate_cluster_missing_kube_tag(mocker):
+    ctx = mocker.Mock()
+    cluster = mock.Mock()
+    cluster.cluster_template.network_driver = "cilium"
+    cluster.labels = {}
+    cluster.master_count = 1
+    cluster.fixed_network = None
+    cluster.fixed_subnet = None
+
+    with pytest.raises(exceptions.KubeTagRequired):
+        utils.validate_cluster(ctx, cluster, master_count=1)
+
+
+@pytest.mark.parametrize("name", ["default-worker", "pool.1", "a"])
+def test_validate_nodegroup_name_valid(name):
+    ng = mock.Mock()
+    ng.name = name
+    utils.validate_nodegroup_name(ng)
+
+
+@pytest.mark.parametrize(
+    "name", ["Invalid_Name", "invalid_name", "a@b", "-bad", "bad-"]
+)
+def test_validate_nodegroup_name_invalid(name):
+    ng = mock.Mock()
+    ng.name = name
+    with pytest.raises(exceptions.MachineInvalidName) as exc_info:
+        utils.validate_nodegroup_name(ng)
+    assert exc_info.value.code == 400

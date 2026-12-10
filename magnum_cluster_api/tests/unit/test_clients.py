@@ -14,6 +14,11 @@
 
 import types
 
+import keystoneauth1.exceptions.http as keystone_http
+import openstack.exceptions as sdk_exceptions
+import pytest
+from magnum.common import exception as magnum_exception
+
 from magnum_cluster_api import clients
 
 
@@ -264,6 +269,91 @@ def test_compute_ignores_magnum_nova_client(mocker):
     compute.delete_server_group.assert_called_once_with(
         "server-group", ignore_missing=True
     )
+
+
+def test_get_server_group_members_quota_limit(mocker):
+    absolute_limits = types.SimpleNamespace(server_group_members=10)
+    compute = types.SimpleNamespace(
+        get_limits=mocker.Mock(
+            return_value=types.SimpleNamespace(absolute=absolute_limits)
+        )
+    )
+    osc = make_openstack_clients(mocker, compute=compute)
+
+    assert osc.get_server_group_members_quota_limit("project-id") == 10
+
+    compute.get_limits.assert_called_once_with(tenant_id="project-id")
+
+
+def test_get_server_group_members_quota_limit_for_context_project(mocker):
+    absolute_limits = types.SimpleNamespace(server_group_members=10)
+    compute = types.SimpleNamespace(
+        get_limits=mocker.Mock(
+            return_value=types.SimpleNamespace(absolute=absolute_limits)
+        )
+    )
+    osc = make_openstack_clients(mocker, compute=compute)
+
+    assert osc.get_server_group_members_quota_limit() == 10
+
+    compute.get_limits.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    "limits_response",
+    [
+        None,
+        types.SimpleNamespace(absolute=None),
+        types.SimpleNamespace(
+            absolute=types.SimpleNamespace(server_group_members=None)
+        ),
+    ],
+)
+def test_get_server_group_members_quota_limit_handles_missing_limits(
+    mocker, limits_response
+):
+    compute = types.SimpleNamespace(
+        get_limits=mocker.Mock(return_value=limits_response)
+    )
+    osc = make_openstack_clients(mocker, compute=compute)
+
+    assert osc.get_server_group_members_quota_limit() is None
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        sdk_exceptions.ForbiddenException(message="forbidden"),
+        sdk_exceptions.HttpException(
+            message="unauthorized",
+            response=types.SimpleNamespace(
+                status_code=401, headers={}, text="unauthorized"
+            ),
+        ),
+        keystone_http.Forbidden("forbidden"),
+        keystone_http.Unauthorized("unauthorized"),
+    ],
+)
+def test_get_server_group_members_quota_limit_maps_auth_errors(mocker, error):
+    compute = types.SimpleNamespace(get_limits=mocker.Mock(side_effect=error))
+    osc = make_openstack_clients(mocker, compute=compute)
+
+    with pytest.raises(magnum_exception.AuthorizationFailure) as exc_info:
+        osc.get_server_group_members_quota_limit("other-project")
+
+    assert exc_info.value.code == 403
+
+
+def test_get_server_group_members_quota_limit_propagates_server_errors(mocker):
+    error = sdk_exceptions.HttpException(
+        message="unavailable",
+        response=types.SimpleNamespace(status_code=503, headers={}, text="unavailable"),
+    )
+    compute = types.SimpleNamespace(get_limits=mocker.Mock(side_effect=error))
+    osc = make_openstack_clients(mocker, compute=compute)
+
+    with pytest.raises(sdk_exceptions.HttpException):
+        osc.get_server_group_members_quota_limit()
 
 
 def test_load_balancers_legacy(mocker):

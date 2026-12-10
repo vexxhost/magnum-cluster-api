@@ -70,4 +70,17 @@ def requests_mock(session_mocker, kubeconfig):
 def mock_rust_driver(session_mocker):
     driver = session_mocker.patch("magnum_cluster_api.magnum_cluster_api.Driver")
     driver.resolve_immutable_fields = lambda _cn, _lbls, variables: variables
+    driver.return_value.resolve_immutable_fields = (
+        lambda _cn, _lbls, variables: variables
+    )
+    driver.return_value.get_cluster_cni_status.return_value = None
     return driver
+
+
+@pytest.fixture(autouse=True)
+def _reset_mock_rust_driver_cni_status(request):
+    yield
+    if "mock_rust_driver" in request.fixturenames:
+        driver = request.getfixturevalue("mock_rust_driver")
+        driver.return_value.get_cluster_cni_status.return_value = None
+        driver.return_value.get_cluster_cni_status.side_effect = None

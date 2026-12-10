@@ -47,7 +47,6 @@ from magnum_cluster_api import (
 from magnum_cluster_api.integrations import cinder, manila
 
 CONF = cfg.CONF
-CALICO_TAG = "v3.32.1"
 
 CLUSTER_CLASS_NODE_VOLUME_DETACH_TIMEOUT = "300s"  # seconds
 
@@ -414,46 +413,26 @@ class LegacyClusterResourcesSecret(ClusterBase):
             importlib_resources.files("magnum_cluster_api") / "manifests"
         )
 
-        data = magnum_cluster_api.Driver.get_legacy_cluster_resource_secret_data(
-            self.cluster
-        )
-
         data = {
-            **data,
-            **{
-                "cloud-config-secret.yaml": yaml.dump(
-                    {
-                        "apiVersion": pykube.Secret.version,
-                        "kind": pykube.Secret.kind,
-                        "metadata": {
-                            "name": "cloud-config",
-                            "namespace": "kube-system",
-                        },
-                        "stringData": {
-                            "cloud.conf": utils.generate_cloud_controller_manager_config(
-                                self.context,
-                                self.pykube_api,
-                                self.cluster,
-                            ),
-                            "ca.crt": magnum_utils.get_openstack_ca(),
-                        },
-                    }
-                ),
-            },
+            "cloud-config-secret.yaml": yaml.dump(
+                {
+                    "apiVersion": pykube.Secret.version,
+                    "kind": pykube.Secret.kind,
+                    "metadata": {
+                        "name": "cloud-config",
+                        "namespace": "kube-system",
+                    },
+                    "stringData": {
+                        "cloud.conf": utils.generate_cloud_controller_manager_config(
+                            self.context,
+                            self.pykube_api,
+                            self.cluster,
+                        ),
+                        "ca.crt": magnum_utils.get_openstack_ca(),
+                    },
+                }
+            ),
         }
-
-        if self.cluster.cluster_template.network_driver == "calico":
-            calico_version = self.cluster.labels.get("calico_tag", CALICO_TAG)
-            data = {
-                **data,
-                **{
-                    "calico.yml": image_utils.update_manifest_images(
-                        self.cluster.uuid,
-                        os.path.join(manifests_path, f"calico/{calico_version}.yaml"),
-                        repository=repository,
-                    )
-                },
-            }
 
         if manila.is_enabled(self.cluster):
             data = {
@@ -886,9 +865,13 @@ def generate_machine_deployments_for_cluster(
     cluster: magnum_objects.Cluster,
     pykube_api: pykube.HTTPClient | None = None,
     namespace: str = "magnum-system",
+    *,
+    nodegroups: list[magnum_objects.NodeGroup] | None = None,
 ) -> list:
     machine_deployments = []
-    for ng in cluster.nodegroups:
+    if nodegroups is None:
+        nodegroups = cluster.nodegroups
+    for ng in nodegroups:
         if ng.role == "master" or ng.status.startswith("DELETE"):
             continue
 
@@ -933,17 +916,6 @@ class Cluster(ClusterBase):
     def name(self) -> str:
         return self.cluster.stack_id
 
-    @property
-    def labels(self) -> dict:
-        labels = {}
-        if self.cluster.cluster_template.network_driver == "calico":
-            cni_version = self.cluster.labels.get("calico_tag", CALICO_TAG)
-            labels = {
-                "cni": f"calico-{cni_version}",
-            }
-
-        return {**super().labels, **labels}
-
     def get_or_none(self) -> objects.Cluster:
         return objects.Cluster.objects(
             self.pykube_api, namespace=self.namespace
@@ -961,7 +933,9 @@ class Cluster(ClusterBase):
         else:
             return "NodeRestriction"
 
-    def get_object(self) -> dict:
+    def get_object(
+        self, nodegroups: list[magnum_objects.NodeGroup] | None = None
+    ) -> dict:
         osc = clients.get_openstack_api(self.context)
         default_volume_type = osc.get_default_volume_type()
         pod_cidr = DEFAULT_POD_CIDR
@@ -979,7 +953,12 @@ class Cluster(ClusterBase):
         # Lookup the flavor from Nova
         control_plane_flavor = utils.lookup_flavor(osc, self.cluster.master_flavor_id)
         worker_flavor = utils.lookup_flavor(osc, self.cluster.flavor_id)
-        image = utils.lookup_image(osc, self.cluster.default_ng_master.image_id)
+        master = (
+            self.cluster.default_ng_master
+            if nodegroups is None
+            else next(ng for ng in nodegroups if ng.role == "master")
+        )
+        image = utils.lookup_image(osc, master.image_id)
 
         variables = {
             "apiServerLoadBalancer": {"enabled": self.cluster.master_lb_enabled},
@@ -1026,8 +1005,9 @@ class Cluster(ClusterBase):
                         "machineDeployments": generate_machine_deployments_for_cluster(
                             self.context,
                             self.cluster,
-                            self.pykube_api,
-                            self.namespace,
+                            pykube_api=self.pykube_api,
+                            namespace=self.namespace,
+                            nodegroups=nodegroups,
                         ),
                     },
                     "variables": [

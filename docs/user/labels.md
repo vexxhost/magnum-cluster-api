@@ -145,19 +145,38 @@ is often accomplished by deploying a driver on each node.
 
 ## Container Networking Interface (CNI)
 
+CNI installation and upgrades are managed by
+[cluster-api-addon-provider-cni](../admin/cni-lifecycle.md).  Leave the version
+label unset to automatically track the newest CNI version compatible with the
+cluster's Kubernetes version across upgrades.
+
 ### Calico
 
 * `calico_tag`
 
-   The version of the Calico container image to use when bootstrapping the
-   cluster.
-   Please note, that in case of selecting version out of the supported range,
-   you will need to supply a manifest for it.
+   Optional Calico version override (for example `3.31` to track the latest
+   patch of minor 3.31, or `v3.31.7` to pin a specific patch).  When unset,
+   `cluster-api-addon-provider-cni` automatically picks and upgrades to the
+   newest Calico version compatible with the cluster's Kubernetes version.
 
-   Default value: `v3.31.3`
-   Supported values: `v3.24.2`, `v3.25.2`, `v3.26.5`, `v3.27.4`, `v3.28.2`, `v3.29.0`, `v3.29.2`, `v3.29.3`, `v3.30.0`, `v3.30.1`, `v3.30.2`, `v3.31.3`
+   Default value: Unset (auto-managed)
 
 ### Cilium
+
+* `cilium_tag`
+
+   Optional Cilium version override (for example `1.19` to track the latest
+   patch of minor 1.19, or `1.19.11` to pin a specific patch).  When unset,
+   `cluster-api-addon-provider-cni` automatically picks and upgrades to the
+   newest Cilium version compatible with the cluster's Kubernetes version.
+
+   Default value: Unset (auto-managed)
+
+* `cilium_ipv4pool`
+
+   IPv4 network in CIDR format used for the Cilium IPAM pod pool.
+
+   Default value: `10.100.0.0/16`
 
 * `cilium_hubble_ui_enabled`
 
