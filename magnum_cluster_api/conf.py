@@ -13,6 +13,7 @@
 # under the License.
 
 from magnum.i18n import _
+from oslo_cache import core as oslo_cache
 from oslo_config import cfg
 
 auto_scaling_group = cfg.OptGroup(name="auto_scaling", title="Options for auto scaling")
@@ -120,6 +121,8 @@ for group in ALL_GROUPS:
 
 for group, opts in ALL_OPTS:
     CONF.register_opts(opts, group=group)
+
+oslo_cache.configure(CONF)
 
 
 def list_opts():

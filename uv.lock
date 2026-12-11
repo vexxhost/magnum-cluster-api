@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.10"
 resolution-markers = [
     "python_full_version >= '3.13'",
@@ -589,15 +589,6 @@ wheels = [
 ]
 
 [[package]]
-name = "diskcache"
-version = "5.6.3"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/3f/21/1c1ffc1a039ddcc459db43cc108658f32c57d271d7289a2794e401d0fdb6/diskcache-5.6.3.tar.gz", hash = "sha256:2c3a3fa2743d8535d832ec61c2054a1641f41775aa7c556758a109941e33e4fc", size = 67916, upload-time = "2023-08-31T06:12:00.316Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/3f/27/4570e78fc0bf5ea0ca45eb1de3818a23787af9b390c0b0a0033a1b8236f9/diskcache-5.6.3-py3-none-any.whl", hash = "sha256:5e31b2d5fbad117cc363ebaf6b689474db18a1f6438bc82358b024abd4c2ca19", size = 45550, upload-time = "2023-08-31T06:11:58.822Z" },
-]
-
-[[package]]
 name = "dnspython"
 version = "2.7.0"
 source = { registry = "https://pypi.org/simple" }
@@ -1158,12 +1149,12 @@ source = { editable = "." }
 dependencies = [
     { name = "certifi" },
     { name = "click" },
-    { name = "diskcache" },
     { name = "eventlet" },
     { name = "haproxyadmin" },
     { name = "kubernetes" },
     { name = "magnum" },
     { name = "openstacksdk" },
+    { name = "oslo-cache" },
     { name = "oslo-concurrency" },
     { name = "oslo-config" },
     { name = "oslo-context" },
@@ -1196,12 +1187,12 @@ dev = [
 requires-dist = [
     { name = "certifi" },
     { name = "click", specifier = ">=8.0.4" },
-    { name = "diskcache", specifier = ">=5.6.1" },
     { name = "eventlet", specifier = ">=0.33.1" },
     { name = "haproxyadmin", specifier = ">=0.2.4" },
     { name = "kubernetes", specifier = ">=24.2.0" },
     { name = "magnum", specifier = ">=15.0.0" },
     { name = "openstacksdk" },
+    { name = "oslo-cache", specifier = ">=3.0.0" },
     { name = "oslo-concurrency", specifier = ">=4.5.0" },
     { name = "oslo-config", specifier = ">=8.8.0" },
     { name = "oslo-context", specifier = ">=4.1.0" },
@@ -3330,7 +3321,7 @@ name = "sqlalchemy"
 version = "2.0.38"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "greenlet", marker = "python_full_version < '3.14' and (platform_machine == 'AMD64' or platform_machine == 'WIN32' or platform_machine == 'aarch64' or platform_machine == 'amd64' or platform_machine == 'ppc64le' or platform_machine == 'win32' or platform_machine == 'x86_64')" },
+    { name = "greenlet", marker = "(python_full_version < '3.14' and platform_machine == 'AMD64') or (python_full_version < '3.14' and platform_machine == 'WIN32') or (python_full_version < '3.14' and platform_machine == 'aarch64') or (python_full_version < '3.14' and platform_machine == 'amd64') or (python_full_version < '3.14' and platform_machine == 'ppc64le') or (python_full_version < '3.14' and platform_machine == 'win32') or (python_full_version < '3.14' and platform_machine == 'x86_64')" },
     { name = "typing-extensions" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/e4/08/9a90962ea72acd532bda71249a626344d855c4032603924b1b547694b837/sqlalchemy-2.0.38.tar.gz", hash = "sha256:e5a4d82bdb4bf1ac1285a68eab02d253ab73355d9f0fe725a97e1e0fa689decb", size = 9634782, upload-time = "2025-02-06T20:10:06.676Z" }
