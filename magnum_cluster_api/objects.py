@@ -131,6 +131,30 @@ class Machine(NamespacedAPIObject):
     endpoint = "machines"
     kind = "Machine"
 
+    @property
+    def server_id(self) -> str | None:
+        """The ID of the server of the machine, or None if there is no server.
+
+        The machine only learns the ID when the server becomes active, which may
+        never happen.
+        """
+        provider_id = self.obj["spec"].get("providerID")
+        if provider_id:
+            return provider_id.split("/")[-1]
+
+        server = OpenStackServer.objects(
+            self.api, namespace=self.namespace
+        ).get_or_none(name=self.obj["spec"]["infrastructureRef"]["name"])
+        if server is None:
+            return None
+        return server.obj.get("status", {}).get("instanceID")
+
+
+class OpenStackServer(NamespacedAPIObject):
+    version = "infrastructure.cluster.x-k8s.io/v1alpha1"
+    endpoint = "openstackservers"
+    kind = "OpenStackServer"
+
 
 class OpenStackCluster(NamespacedAPIObject):
     version = "infrastructure.cluster.x-k8s.io/v1beta1"
