@@ -259,6 +259,7 @@ def cluster_obj(
         front_proxy_ca_cert_ref=uuidutils.generate_uuid(),
         labels=cluster_template.labels,
     )
+    cluster.coe_version = None
     cluster.save = mock.MagicMock()
 
     return cluster
