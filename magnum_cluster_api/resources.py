@@ -843,10 +843,14 @@ def mutate_machine_deployment(
 
 
 def generate_machine_deployments_for_cluster(
-    context: context.RequestContext, cluster: magnum_objects.Cluster
+    context: context.RequestContext,
+    cluster: magnum_objects.Cluster,
+    nodegroups: list[magnum_objects.NodeGroup] | None = None,
 ) -> list:
     machine_deployments = []
-    for ng in cluster.nodegroups:
+    if nodegroups is None:
+        nodegroups = cluster.nodegroups
+    for ng in nodegroups:
         if ng.role == "master" or ng.status.startswith("DELETE"):
             continue
 
@@ -902,7 +906,9 @@ class Cluster(ClusterBase):
         else:
             return "NodeRestriction"
 
-    def get_object(self) -> dict:
+    def get_object(
+        self, nodegroups: list[magnum_objects.NodeGroup] | None = None
+    ) -> dict:
         osc = clients.get_openstack_api(self.context)
         default_volume_type = osc.get_default_volume_type()
         pod_cidr = DEFAULT_POD_CIDR
@@ -920,7 +926,12 @@ class Cluster(ClusterBase):
         # Lookup the flavor from Nova
         control_plane_flavor = utils.lookup_flavor(osc, self.cluster.master_flavor_id)
         worker_flavor = utils.lookup_flavor(osc, self.cluster.flavor_id)
-        image = utils.lookup_image(osc, self.cluster.default_ng_master.image_id)
+        master = (
+            self.cluster.default_ng_master
+            if nodegroups is None
+            else next(ng for ng in nodegroups if ng.role == "master")
+        )
+        image = utils.lookup_image(osc, master.image_id)
 
         variables = {
             "apiServerLoadBalancer": {"enabled": self.cluster.master_lb_enabled},
@@ -965,7 +976,7 @@ class Cluster(ClusterBase):
                     },
                     "workers": {
                         "machineDeployments": generate_machine_deployments_for_cluster(
-                            self.context, self.cluster
+                            self.context, self.cluster, nodegroups
                         ),
                     },
                     "variables": [

@@ -40,6 +40,14 @@ LOG = logging.getLogger(__name__)
 CNI_HOOK_FAILURE_GRACE_SECONDS = 30
 
 
+def _upgraded_flavor_id(current, old_template, new_template, role):
+    """Only follow a changed template default if the current flavor matches it."""
+    field = "master_flavor_id" if role == "master" else "flavor_id"
+    if current == getattr(old_template, field, None):
+        return getattr(new_template, field, None) or current
+    return current
+
+
 def cluster_lock_wrapper(func):
     def wrapper(*args, **kwargs):
         cluster = args[2]  # Assuming cluster is the second argument
@@ -652,6 +660,10 @@ class BaseDriver(driver.Driver):
         Upgrade a cluster to a new version of Kubernetes.
 
         The only label that we change during the upgrade is the `kube_tag` label.
+        Flavors that inherited the current ClusterTemplate's defaults are moved to
+        the target ClusterTemplate's flavors so Cluster API can roll existing nodes
+        onto them.  Explicit cluster or node group flavor overrides are preserved,
+        and flavor changes are reverted if the topology update is not applied.
 
         Historically, the upgrade cluster has been a "hammer" that was used to sync the
         Kubernetes Cluster API objects with the Magnum objects.  However, by doing this,
@@ -677,6 +689,13 @@ class BaseDriver(driver.Driver):
 
         old_template_id = cluster.cluster_template_id
         old_labels = dict(cluster.labels or {})
+        old_master_flavor_id = cluster.master_flavor_id
+        old_flavor_id = cluster.flavor_id
+
+        # Magnum reloads nodegroups on every access. Render from private copies
+        # so a rejected topology leaves both the caller and the DB untouched.
+        nodegroups = [ng.obj_clone() for ng in cluster.nodegroups]
+        is_single_node = self._is_single_node(nodegroups)
 
         cluster.cluster_template_id = cluster_template.uuid
         cluster.cluster_template = cluster_template
@@ -685,13 +704,12 @@ class BaseDriver(driver.Driver):
         # Reassigning `cluster.labels` (rather than mutating in place) ensures
         # oslo_versionedobjects marks `labels` dirty so Magnum persists it.
         cluster.labels = updated_labels
-
-        nodegroups = list(cluster.nodegroups)
-        nodegroup_snapshots = [
-            (ng, ng.status, ng.image_id, dict(ng.labels or {})) for ng in nodegroups
-        ]
-        mutated_nodegroups = []
-        is_single_node = self._is_single_node(nodegroups)
+        cluster.master_flavor_id = _upgraded_flavor_id(
+            old_master_flavor_id, old_template, cluster_template, "master"
+        )
+        cluster.flavor_id = _upgraded_flavor_id(
+            old_flavor_id, old_template, cluster_template, "worker"
+        )
 
         # NOTE(mnaser): We run a full apply on the cluster regardless of the changes, since
         #               the expectation is that running an upgrade operation will change
@@ -706,14 +724,16 @@ class BaseDriver(driver.Driver):
             except magnum_cluster_api.CniValidationError as err:
                 raise exceptions.ClusterCNIPreflightFailed(reason=str(err)) from err
 
-            for ng, orig_status, orig_image_id, orig_labels in nodegroup_snapshots:
+            for ng in nodegroups:
                 ng.status = fields.ClusterStatus.UPDATE_IN_PROGRESS
                 ng.image_id = cluster_template.image_id
-                ng_labels = dict(orig_labels)
-                ng_labels["kube_tag"] = cluster_template.labels["kube_tag"]
-                ng.labels = ng_labels
-                ng.save()
-                mutated_nodegroups.append((ng, orig_status, orig_image_id, orig_labels))
+                ng.flavor_id = _upgraded_flavor_id(
+                    ng.flavor_id, old_template, cluster_template, ng.role
+                )
+                ng.labels = {
+                    **(ng.labels or {}),
+                    "kube_tag": cluster_template.labels["kube_tag"],
+                }
 
             # Build and validate the CAPI Cluster manifest (OpenStack lookups,
             # immutable-field resolution, and CAPI validating webhook dry-run)
@@ -725,7 +745,7 @@ class BaseDriver(driver.Driver):
                 self.k8s_api,
                 cluster,
                 rust_driver=self.rust_driver,
-            ).get_object()
+            ).get_object(nodegroups=nodegroups)
 
             # Ensure the target release's ClusterClass exists before CAPI's
             # dry-run validating webhook checks spec.topology.class and its
@@ -762,9 +782,17 @@ class BaseDriver(driver.Driver):
             if old_template is not None:
                 cluster.cluster_template = old_template
             cluster.labels = old_labels
+            cluster.master_flavor_id = old_master_flavor_id
+            cluster.flavor_id = old_flavor_id
             if hasattr(cluster, "obj_reset_changes"):
                 cluster.obj_reset_changes(
-                    ["cluster_template_id", "cluster_template", "labels"],
+                    [
+                        "cluster_template_id",
+                        "cluster_template",
+                        "labels",
+                        "master_flavor_id",
+                        "flavor_id",
+                    ],
                     recursive=True,
                 )
             if cni_mutated:
@@ -776,20 +804,11 @@ class BaseDriver(driver.Driver):
                         cluster.uuid,
                         exc_info=True,
                     )
-            for ng, orig_status, orig_image_id, orig_labels in mutated_nodegroups:
-                try:
-                    ng.status = orig_status
-                    ng.image_id = orig_image_id
-                    ng.labels = orig_labels
-                    ng.save()
-                except Exception:
-                    LOG.warning(
-                        "Failed to roll back nodegroup %s for cluster %s after upgrade failure.",
-                        ng.name,
-                        cluster.uuid,
-                        exc_info=True,
-                    )
             raise
+
+        # CAPI accepted the topology. A DB error here must not roll back CNI.
+        for ng in nodegroups:
+            ng.save()
 
         # NOTE(mnaser): We do not save the cluster object here because the Magnum driver
         #               will save the object that it passed to us here.
