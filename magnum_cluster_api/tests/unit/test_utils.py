@@ -951,6 +951,45 @@ def test_validate_cluster_upgrade_cni_rules():
 
 
 @pytest.mark.parametrize(
+    "current,target,allowed",
+    [
+        ("v1.35.5", "v1.35.6", True),
+        ("v1.35.5", "v1.35.5", True),
+        ("v1.35.5", "v1.36.0", True),
+        ("v1.35.5", "v1.35.4", False),
+        ("v1.36.0", "v1.35.5", False),
+        ("v1.35.5", "v1.37.0", False),
+        ("v1.35.5", "v2.0.0", False),
+        ("v1.35.5+k3s2", "v1.35.5+k3s1", True),
+        # Nothing to compare with
+        (None, "v1.35.5", True),
+        ("master", "v1.35.5", True),
+    ],
+)
+def test_validate_cluster_upgrade_version(current, target, allowed):
+    cluster = mock.Mock(coe_version=current, labels={})
+    cluster.cluster_template = mock.Mock(network_driver="calico", labels={})
+    template = mock.Mock(network_driver="calico", labels={"kube_tag": target})
+
+    if allowed:
+        assert utils.validate_cluster_upgrade(cluster, template)["kube_tag"] == target
+        return
+    with pytest.raises(exceptions.UnsupportedUpgradePath) as exc_info:
+        utils.validate_cluster_upgrade(cluster, template)
+    assert exc_info.value.code == 400
+
+
+def test_validate_upgrade_path_prefers_coe_version():
+    # Upgraded to v1.35.5 by a release that did not save the label
+    cluster = mock.Mock(coe_version="v1.35.5", labels={"kube_tag": "v1.34.1"})
+    utils.validate_upgrade_path(cluster, "v1.36.1")
+
+    cluster.coe_version = None
+    with pytest.raises(exceptions.UnsupportedUpgradePath):
+        utils.validate_upgrade_path(cluster, "v1.36.1")
+
+
+@pytest.mark.parametrize(
     "kube_tag", ["v1.31.0", "v1.35.5", "v1.36.0-rc.1", "v1.31.0+k3s1"]
 )
 def test_validate_kube_tag_present(kube_tag):

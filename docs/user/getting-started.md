@@ -224,8 +224,9 @@ this using a few several ways, we cover a few of them in this section.
 
 ### Upgrading
 
-The Cluster API driver for Magnum supports upgrading Kubernetes clusters to any
-minor release in the same series or one major release ahead.  The upgrade
+The Cluster API driver for Magnum supports upgrading Kubernetes clusters to a
+newer patch release or to the next minor release, for example from 1.35 to 1.36.
+Downgrades and upgrades that skip a minor release are rejected.  The upgrade
 process is performed in-place, meaning that the existing cluster is upgraded to
 the new version without creating a new cluster in a rolling fashion.
 
