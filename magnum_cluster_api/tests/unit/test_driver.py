@@ -990,6 +990,12 @@ def test_update_cluster_status_allows_legacy_cluster_without_clustercni(
     assert cluster_obj.status_reason is None
 
 
+@pytest.fixture
+def save_nodegroup(mocker):
+    # Staged Magnum clones don't inherit instance-level save mocks.
+    return mocker.patch("magnum.objects.NodeGroup.save", autospec=True)
+
+
 @pytest.mark.parametrize(
     "network_driver,tag_key,old_tpl_labels,cluster_labels,new_tpl_labels,expected_labels",
     [
@@ -1032,6 +1038,7 @@ def test_update_cluster_status_allows_legacy_cluster_without_clustercni(
     ],
 )
 def test_upgrade_cluster_syncs_cni_labels(
+    save_nodegroup,
     mocker,
     context,
     mock_rust_driver,
@@ -1078,10 +1085,11 @@ def test_upgrade_cluster_syncs_cni_labels(
     assert "cluster_template_id" in cluster_obj.obj_what_changed()
     assert "cluster_template" not in cluster_obj.obj_what_changed()
     assert cluster_obj.cluster_template.uuid == new_template.uuid
-    for ng in cluster_obj.nodegroups:
+    assert save_nodegroup.call_count == len(cluster_obj.nodegroups)
+    for call in save_nodegroup.call_args_list:
+        ng = call.args[0]
         assert ng.labels["kube_tag"] == new_tpl_labels["kube_tag"]
         assert "labels" in ng.obj_what_changed()
-        ng.save.assert_called_once()
     ubuntu_driver.rust_driver.upgrade_cluster.assert_called_once_with(
         cluster_obj, is_single_node=False, apply_cluster_class=False
     )
@@ -1254,7 +1262,10 @@ def test_upgrade_cluster_aborts_before_rust_upgrade_on_get_object_error(
         assert ng.labels == {"kube_tag": "v1.33.12"}
 
 
+@pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "live"])
 def test_upgrade_cluster_restores_cluster_and_nodegroups_on_kube_update_failure(
+    dry_run,
+    save_nodegroup,
     mocker,
     context,
     mock_rust_driver,
@@ -1265,6 +1276,8 @@ def test_upgrade_cluster_restores_cluster_and_nodegroups_on_kube_update_failure(
         context,
         network_driver="cilium",
         image_id="old-image",
+        master_flavor_id="old-master",
+        flavor_id="old-worker",
         labels={"kube_tag": "v1.33.12"},
     )
     new_template = utils.get_test_cluster_template(
@@ -1272,12 +1285,16 @@ def test_upgrade_cluster_restores_cluster_and_nodegroups_on_kube_update_failure(
         uuid=uuidutils.generate_uuid(),
         network_driver="cilium",
         image_id="new-image",
+        master_flavor_id="new-master",
+        flavor_id="new-worker",
         labels={"kube_tag": "v1.34.8", "cilium_tag": "1.19"},
     )
     cluster_obj.cluster_template = old_template
     cluster_obj.cluster_template_id = old_template.uuid
     cluster_obj.labels = {"kube_tag": "v1.33.12"}
     cluster_obj.stack_id = "kube-abcde"
+    cluster_obj.master_flavor_id = old_template.master_flavor_id
+    cluster_obj.flavor_id = old_template.flavor_id
     cluster_obj.obj_reset_changes(recursive=True)
     for ng in cluster_obj.nodegroups:
         ng.status = fields.ClusterStatus.CREATE_COMPLETE
@@ -1287,11 +1304,10 @@ def test_upgrade_cluster_restores_cluster_and_nodegroups_on_kube_update_failure(
         ng.save.reset_mock()
 
     ubuntu_driver._kube_client = mocker.MagicMock()
-    # Dry-run succeeds, final live update_cluster fails -> ClusterCNI must roll back.
-    ubuntu_driver._kube_client.update_cluster.side_effect = [
-        None,
-        RuntimeError("apiserver 500"),
-    ]
+    error = RuntimeError("apiserver 500")
+    ubuntu_driver._kube_client.update_cluster.side_effect = (
+        error if dry_run else [None, error]
+    )
     ubuntu_driver.rust_driver.reset_mock(side_effect=True)
     ubuntu_driver.rust_driver.snapshot_cluster_cni.return_value = '{"type":"cilium"}'
     mocker.patch("magnum_cluster_api.resources.apply_cluster_from_magnum_cluster")
@@ -1302,9 +1318,16 @@ def test_upgrade_cluster_restores_cluster_and_nodegroups_on_kube_update_failure(
     with pytest.raises(RuntimeError, match="apiserver 500"):
         ubuntu_driver.upgrade_cluster(context, cluster_obj, new_template, None, None)
 
-    ubuntu_driver.rust_driver.restore_cluster_cni.assert_called_once_with(
-        "kube-abcde", '{"type":"cilium"}'
-    )
+    if dry_run:
+        ubuntu_driver.rust_driver.upgrade_cluster.assert_not_called()
+        ubuntu_driver.rust_driver.restore_cluster_cni.assert_not_called()
+    else:
+        ubuntu_driver.rust_driver.restore_cluster_cni.assert_called_once_with(
+            "kube-abcde", '{"type":"cilium"}'
+        )
+    save_nodegroup.assert_not_called()
+    assert cluster_obj.master_flavor_id == "old-master"
+    assert cluster_obj.flavor_id == "old-worker"
     assert cluster_obj.cluster_template_id == old_template.uuid
     assert cluster_obj.cluster_template.uuid == old_template.uuid
     assert cluster_obj.labels == {"kube_tag": "v1.33.12"}
@@ -1313,60 +1336,11 @@ def test_upgrade_cluster_restores_cluster_and_nodegroups_on_kube_update_failure(
         assert ng.status == fields.ClusterStatus.CREATE_COMPLETE
         assert ng.image_id == "old-image"
         assert ng.labels == {"kube_tag": "v1.33.12"}
-        assert ng.save.call_count == 2
-
-
-def test_upgrade_cluster_aborts_before_rust_upgrade_on_dry_run_webhook_failure(
-    mocker,
-    context,
-    mock_rust_driver,
-    ubuntu_driver,
-    cluster_obj,
-):
-    old_template = utils.get_test_cluster_template(
-        context,
-        network_driver="cilium",
-        image_id="old-image",
-        labels={"kube_tag": "v1.33.12"},
-    )
-    new_template = utils.get_test_cluster_template(
-        context,
-        uuid=uuidutils.generate_uuid(),
-        network_driver="cilium",
-        image_id="new-image",
-        labels={"kube_tag": "v1.35.5"},
-    )
-    cluster_obj.cluster_template = old_template
-    cluster_obj.cluster_template_id = old_template.uuid
-    cluster_obj.labels = {"kube_tag": "v1.33.12"}
-    cluster_obj.stack_id = "kube-abcde"
-    cluster_obj.obj_reset_changes(recursive=True)
-    for ng in cluster_obj.nodegroups:
-        ng.status = fields.ClusterStatus.CREATE_COMPLETE
-        ng.image_id = "old-image"
-        ng.labels = {"kube_tag": "v1.33.12"}
-        ng.obj_reset_changes(recursive=True)
-        ng.save.reset_mock()
-
-    ubuntu_driver._kube_client = mocker.MagicMock()
-    ubuntu_driver._kube_client.update_cluster.side_effect = RuntimeError(
-        "webhook rejected version jump"
-    )
-    ubuntu_driver.rust_driver.reset_mock(side_effect=True)
-    mocker.patch(
-        "magnum_cluster_api.resources.Cluster.get_object", return_value={"spec": {}}
-    )
-
-    with pytest.raises(RuntimeError, match="webhook rejected version jump"):
-        ubuntu_driver.upgrade_cluster(context, cluster_obj, new_template, None, None)
-
-    ubuntu_driver.rust_driver.upgrade_cluster.assert_not_called()
-    ubuntu_driver.rust_driver.restore_cluster_cni.assert_not_called()
-    assert cluster_obj.cluster_template_id == old_template.uuid
-    assert cluster_obj.obj_what_changed() == set()
+        ng.save.assert_not_called()
 
 
 def test_upgrade_cluster_applies_cluster_class_before_dry_run_and_rolls_back_cni_on_upgrade_error(
+    save_nodegroup,
     mocker,
     context,
     mock_rust_driver,
@@ -1399,6 +1373,7 @@ def test_upgrade_cluster_applies_cluster_class_before_dry_run_and_rolls_back_cni
         ng.save.reset_mock()
 
     call_order = []
+    save_nodegroup.side_effect = lambda ng: call_order.append("save_nodegroup")
     ubuntu_driver._kube_client = mocker.MagicMock()
     ubuntu_driver._kube_client.update_cluster.side_effect = (
         lambda _ns, _name, _obj, dry_run=False: call_order.append(
@@ -1437,6 +1412,8 @@ def test_upgrade_cluster_applies_cluster_class_before_dry_run_and_rolls_back_cni
             "snapshot_cni",
             "rust_upgrade",
             "update_cluster(live)",
+            "save_nodegroup",
+            "save_nodegroup",
         ]
 
         # Ambiguous timeout during rust_driver.upgrade_cluster must still roll back CNI.
@@ -1821,87 +1798,90 @@ class TestDriver:
             json=json,
         )
 
-    def _prepare_upgrade(self, context, ubuntu_driver, cluster_template, mocker):
-        """
-        Set up a cluster on `cluster_template` whose default node groups inherit
-        its flavors, plus a custom worker pool with an explicit flavor override.
-        """
-        cluster_template.master_flavor_id = "old-control-plane-flavor"
-        cluster_template.flavor_id = "old-worker-flavor"
-
+    @pytest.mark.parametrize(
+        "master,worker,target_master,target_worker,expected_master,expected_worker",
+        [
+            ("m1", "w1", "m2", "w2", "m2", "w2"),
+            ("custom-m", "custom-w", "m2", "w2", "custom-m", "custom-w"),
+            ("m1", "w1", None, "w2", "m1", "w2"),
+            ("m1", "w1", "m2", None, "m2", "w1"),
+        ],
+        ids=["inherited", "overrides", "omit-master", "omit-worker"],
+    )
+    def test_upgrade_cluster_flavors(
+        self,
+        context,
+        mock_rust_driver,
+        mock_osc,
+        ubuntu_driver,
+        cluster_template,
+        mocker,
+        save_nodegroup,
+        master,
+        worker,
+        target_master,
+        target_worker,
+        expected_master,
+        expected_worker,
+    ):
+        cluster_template.master_flavor_id = "m1"
+        cluster_template.flavor_id = "w1"
+        self.cluster.cluster_template = cluster_template
         self.cluster.cluster_template_id = cluster_template.uuid
-        self.cluster.master_flavor_id = cluster_template.master_flavor_id
-        self.cluster.flavor_id = cluster_template.flavor_id
-
         control_plane, default_worker = self.cluster.nodegroups
-        control_plane.uuid = uuidutils.generate_uuid()
-        control_plane.flavor_id = cluster_template.master_flavor_id
-        default_worker.uuid = uuidutils.generate_uuid()
-        default_worker.flavor_id = cluster_template.flavor_id
+        self.cluster.master_flavor_id = control_plane.flavor_id = master
+        self.cluster.flavor_id = default_worker.flavor_id = worker
+        gpu = default_worker.obj_clone()
+        gpu.name = "gpu-worker"
+        gpu.flavor_id = "gpu"
+        groups = [control_plane, default_worker, gpu]
+        for ng in groups:
+            ng.uuid = uuidutils.generate_uuid()
+        mocker.patch("magnum.objects.NodeGroup.list", return_value=groups)
 
-        custom_worker = utils.get_test_nodegroup(
-            context,
-            uuid=uuidutils.generate_uuid(),
-            name="gpu-worker",
-            role="worker",
-            node_count=1,
-            flavor_id="gpu-flavor",
-            image_id=cluster_template.image_id,
-            labels=dict(cluster_template.labels),
-            status=fields.ClusterStatus.CREATE_COMPLETE,
-        )
-        custom_worker.save = mocker.MagicMock()
-        mocker.patch(
-            "magnum.objects.NodeGroup.list",
-            return_value=[control_plane, default_worker, custom_worker],
-        )
-
+        target = cluster_template.obj_clone()
+        target.uuid = uuidutils.generate_uuid()
+        target.image_id = uuidutils.generate_uuid()
+        target.master_flavor_id = target_master
+        target.flavor_id = target_worker
         mocker.patch("magnum_cluster_api.resources.apply_cluster_from_magnum_cluster")
         mocker.patch(
+            "magnum_cluster_api.utils.lookup_image",
+            side_effect=lambda osc, image_id: {"id": image_id},
+        )
+        mocker.patch(
             "magnum_cluster_api.utils.lookup_flavor",
-            side_effect=lambda _osc, flavor_id: sdk_flavor.Flavor(
-                name=f"flavor-{flavor_id}", disk=10, ram=1024, vcpus=1
+            side_effect=lambda osc, flavor_id: sdk_flavor.Flavor(
+                name=flavor_id, disk=10, ram=1024, vcpus=1
             ),
         )
         mocker.patch(
             "magnum_cluster_api.utils.ensure_worker_server_group",
-            return_value="worker-server-group",
+            return_value="worker-group",
         )
         mocker.patch(
             "magnum_cluster_api.utils.ensure_controlplane_server_group",
-            return_value="control-plane-server-group",
+            return_value="master-group",
         )
         ubuntu_driver._kube_client = mocker.MagicMock()
 
-        return control_plane, default_worker, custom_worker
+        ubuntu_driver.upgrade_cluster(context, self.cluster, target, None, None)
 
-    def _new_cluster_template(self, context, cluster_template, mocker, **kwargs):
-        new_cluster_template = utils.get_test_cluster_template(
-            context,
-            uuid=uuidutils.generate_uuid(),
-            image_id=cluster_template.image_id,
-            master_lb_enabled=True,
-            external_network_id=cluster_template.external_network_id,
-            dns_nameserver="8.8.8.8",
-            cluster_distro="ubuntu",
-            network_driver="calico",
-            labels=dict(cluster_template.labels),
-            **kwargs,
-        )
-        cluster_templates = {
-            cluster_template.uuid: cluster_template,
-            new_cluster_template.uuid: new_cluster_template,
-        }
-        mocker.patch(
-            "magnum.objects.ClusterTemplate.get_by_uuid",
-            side_effect=lambda _ctx, uuid: cluster_templates[uuid],
-        )
-        return new_cluster_template
-
-    def _topology_flavors(self, ubuntu_driver):
-        cluster_object = ubuntu_driver.kube_client.update_cluster.call_args.args[2]
-        topology = cluster_object["spec"]["topology"]
+        assert self.cluster.master_flavor_id == expected_master
+        assert self.cluster.flavor_id == expected_worker
+        saved = [call.args[0] for call in save_nodegroup.call_args_list]
+        assert [ng.flavor_id for ng in saved] == [
+            expected_master,
+            expected_worker,
+            "gpu",
+        ]
+        assert all(ng.image_id == target.image_id for ng in saved)
+        manifest = ubuntu_driver.kube_client.update_cluster.call_args.args[2]
+        topology = manifest["spec"]["topology"]
         variables = {v["name"]: v["value"] for v in topology["variables"]}
+        assert variables["controlPlaneFlavor"] == expected_master
+        assert variables["flavor"] == expected_worker
+        assert variables["imageUUID"] == target.image_id
         worker_flavors = {
             md["name"]: next(
                 v["value"]
@@ -1910,166 +1890,7 @@ class TestDriver:
             )
             for md in topology["workers"]["machineDeployments"]
         }
-        return variables["controlPlaneFlavor"], worker_flavors
-
-    def test_upgrade_cluster_updates_inherited_flavors_and_preserves_overrides(
-        self,
-        context,
-        requests_mock,
-        mock_rust_driver,
-        mock_osc,
-        ubuntu_driver,
-        cluster_template,
-        mocker,
-    ):
-        control_plane, default_worker, custom_worker = self._prepare_upgrade(
-            context, ubuntu_driver, cluster_template, mocker
-        )
-        new_cluster_template = self._new_cluster_template(
-            context,
-            cluster_template,
-            mocker,
-            master_flavor_id="new-control-plane-flavor",
-            flavor_id="new-worker-flavor",
-        )
-
-        ubuntu_driver.upgrade_cluster(
-            context, self.cluster, new_cluster_template, None, None
-        )
-
-        assert self.cluster.cluster_template_id == new_cluster_template.uuid
-        assert self.cluster.master_flavor_id == "new-control-plane-flavor"
-        assert self.cluster.flavor_id == "new-worker-flavor"
-        assert control_plane.flavor_id == "new-control-plane-flavor"
-        assert default_worker.flavor_id == "new-worker-flavor"
-        assert custom_worker.flavor_id == "gpu-flavor"
-
-        control_plane_flavor, worker_flavors = self._topology_flavors(ubuntu_driver)
-        assert control_plane_flavor == "flavor-new-control-plane-flavor"
-        assert worker_flavors == {
-            default_worker.name: "flavor-new-worker-flavor",
-            custom_worker.name: "flavor-gpu-flavor",
-        }
-
-    def test_upgrade_cluster_to_same_template_preserves_flavor_overrides(
-        self,
-        context,
-        requests_mock,
-        mock_rust_driver,
-        mock_osc,
-        ubuntu_driver,
-        cluster_template,
-        mocker,
-    ):
-        control_plane, default_worker, custom_worker = self._prepare_upgrade(
-            context, ubuntu_driver, cluster_template, mocker
-        )
-        self.cluster.master_flavor_id = "override-control-plane-flavor"
-        self.cluster.flavor_id = "override-worker-flavor"
-        control_plane.flavor_id = "override-control-plane-flavor"
-        default_worker.flavor_id = "override-worker-flavor"
-
-        ubuntu_driver.upgrade_cluster(
-            context, self.cluster, cluster_template, None, None
-        )
-
-        assert self.cluster.master_flavor_id == "override-control-plane-flavor"
-        assert self.cluster.flavor_id == "override-worker-flavor"
-        assert control_plane.flavor_id == "override-control-plane-flavor"
-        assert default_worker.flavor_id == "override-worker-flavor"
-        assert custom_worker.flavor_id == "gpu-flavor"
-
-        control_plane_flavor, worker_flavors = self._topology_flavors(ubuntu_driver)
-        assert control_plane_flavor == "flavor-override-control-plane-flavor"
-        assert worker_flavors == {
-            default_worker.name: "flavor-override-worker-flavor",
-            custom_worker.name: "flavor-gpu-flavor",
-        }
-
-    @pytest.mark.parametrize(
-        "omitted_field", ["master_flavor_id", "flavor_id"], ids=lambda f: f"omit-{f}"
-    )
-    def test_upgrade_cluster_keeps_flavor_omitted_by_target_template(
-        self,
-        context,
-        requests_mock,
-        mock_rust_driver,
-        mock_osc,
-        ubuntu_driver,
-        cluster_template,
-        mocker,
-        omitted_field,
-    ):
-        control_plane, default_worker, _ = self._prepare_upgrade(
-            context, ubuntu_driver, cluster_template, mocker
-        )
-        new_flavors = {
-            "master_flavor_id": "new-control-plane-flavor",
-            "flavor_id": "new-worker-flavor",
-        }
-        new_flavors[omitted_field] = None
-        new_cluster_template = self._new_cluster_template(
-            context, cluster_template, mocker, **new_flavors
-        )
-
-        ubuntu_driver.upgrade_cluster(
-            context, self.cluster, new_cluster_template, None, None
-        )
-
-        expected_master = new_flavors["master_flavor_id"] or "old-control-plane-flavor"
-        expected_worker = new_flavors["flavor_id"] or "old-worker-flavor"
-        assert self.cluster.master_flavor_id == expected_master
-        assert self.cluster.flavor_id == expected_worker
-        assert control_plane.flavor_id == expected_master
-        assert default_worker.flavor_id == expected_worker
-
-        control_plane_flavor, worker_flavors = self._topology_flavors(ubuntu_driver)
-        assert control_plane_flavor == f"flavor-{expected_master}"
-        assert worker_flavors[default_worker.name] == f"flavor-{expected_worker}"
-
-    def test_upgrade_cluster_restores_flavors_when_topology_is_rejected(
-        self,
-        context,
-        requests_mock,
-        mock_rust_driver,
-        mock_osc,
-        ubuntu_driver,
-        cluster_template,
-        mocker,
-    ):
-        control_plane, default_worker, custom_worker = self._prepare_upgrade(
-            context, ubuntu_driver, cluster_template, mocker
-        )
-        new_cluster_template = self._new_cluster_template(
-            context,
-            cluster_template,
-            mocker,
-            master_flavor_id="new-control-plane-flavor",
-            flavor_id="new-worker-flavor",
-        )
-        ubuntu_driver.kube_client.update_cluster.side_effect = RuntimeError(
-            "admission webhook denied the request"
-        )
-        control_plane.save.reset_mock()
-        default_worker.save.reset_mock()
-        custom_worker.save.reset_mock()
-
-        with pytest.raises(RuntimeError, match="admission webhook denied"):
-            ubuntu_driver.upgrade_cluster(
-                context, self.cluster, new_cluster_template, None, None
-            )
-
-        assert self.cluster.cluster_template_id == cluster_template.uuid
-        assert self.cluster.master_flavor_id == "old-control-plane-flavor"
-        assert self.cluster.flavor_id == "old-worker-flavor"
-        assert control_plane.flavor_id == "old-control-plane-flavor"
-        assert default_worker.flavor_id == "old-worker-flavor"
-        assert custom_worker.flavor_id == "gpu-flavor"
-        # Every mutated node group is saved again with its previous values.
-        assert control_plane.save.call_count == 2
-        assert default_worker.save.call_count == 2
-        assert custom_worker.save.call_count == 2
-        assert not {"master_flavor_id", "flavor_id"} & self.cluster.obj_what_changed()
+        assert worker_flavors == {default_worker.name: expected_worker, gpu.name: "gpu"}
 
     def test_create_cluster(
         self,
