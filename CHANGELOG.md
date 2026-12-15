@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.41.0](https://github.com/vexxhost/magnum-cluster-api/compare/v0.40.0...v0.41.0) (2026-12-14)
+
+
+### Features
+
+* manage CNI lifecycle via cluster-api-addon-provider-cni ([#1181](https://github.com/vexxhost/magnum-cluster-api/issues/1181)) ([d7f6d69](https://github.com/vexxhost/magnum-cluster-api/commit/d7f6d697c43ea0a9badf210ba919bae662a4107f))
+* update node flavors during cluster upgrades ([#1151](https://github.com/vexxhost/magnum-cluster-api/issues/1151)) ([d75324b](https://github.com/vexxhost/magnum-cluster-api/commit/d75324b3ec7d66756b77cc5247a0e53c005c5720))
+
+
+### Bug Fixes
+
+* validate server_group_members quota in API validation hooks ([#1048](https://github.com/vexxhost/magnum-cluster-api/issues/1048)) ([262f214](https://github.com/vexxhost/magnum-cluster-api/commit/262f214d8ed9a1ad82be469c0ef480055ba83de7))
+
 ## [0.40.0](https://github.com/vexxhost/magnum-cluster-api/compare/v0.39.0...v0.40.0) (2026-12-08)
 
 
