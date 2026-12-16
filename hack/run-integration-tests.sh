@@ -36,6 +36,96 @@ if [[ "${KUBELET_SERVING_CERT_VERIFICATION,,}" == "true" ]]; then
   CLUSTER_LABELS+=(--label kubelet_serving_cert_verification_enabled=true)
 fi
 
+# Verify synchronous API-level driver validation rejects missing or bad kube_tag
+IMAGE_ID=$(openstack image show "${IMAGE_NAME}" -c id -f value)
+NO_KUBE_TAG_TEMPLATE="k8s-no-kube-tag-$$"
+INVALID_TEMPLATE="k8s-invalid-template-$$"
+NO_KUBE_TAG_TEMPLATE_UUID=""
+cleanup_validation_resources() {
+  for cluster_name in "k8s-invalid-missing-kube-tag-$$" "k8s-invalid-bad-kube-tag-$$"; do
+    openstack coe cluster delete "${cluster_name}" >/dev/null 2>&1 || true
+  done
+  openstack coe cluster template delete "${INVALID_TEMPLATE}" >/dev/null 2>&1 || true
+  openstack coe cluster template delete "${NO_KUBE_TAG_TEMPLATE_UUID:-${NO_KUBE_TAG_TEMPLATE}}" >/dev/null 2>&1 || true
+}
+trap cleanup_validation_resources EXIT
+
+openstack coe cluster template create \
+    --image "${IMAGE_ID}" \
+    --external-network public \
+    --dns-nameserver "${DNS_NAMESERVER}" \
+    --master-lb-enabled \
+    --master-flavor m1.large \
+    --flavor m1.large \
+    --network-driver "${NETWORK_DRIVER}" \
+    --docker-storage-driver overlay2 \
+    --coe kubernetes \
+    "${NO_KUBE_TAG_TEMPLATE}"
+
+NO_KUBE_TAG_TEMPLATE_UUID=$(openstack coe cluster template show -c uuid -f value "${NO_KUBE_TAG_TEMPLATE}")
+
+assert_sync_api_rejection() {
+  local expected_substring="$1"
+  local resource_type="$2"
+  local resource_name="$3"
+  shift 3
+  set +e
+  local output
+  output=$("$@" 2>&1)
+  local rc=$?
+  set -e
+  echo "${output}"
+  if [[ ${rc} -eq 0 ]]; then
+    echo "Expected synchronous API rejection for ${resource_name}, but command succeeded"
+    exit 1
+  fi
+  if [[ "${output}" != *"HTTP 400"* ]] || [[ "${output}" != *"${expected_substring}"* ]]; then
+    echo "Expected HTTP 400 mentioning '${expected_substring}', got: ${output}"
+    exit 1
+  fi
+  if [[ "${resource_type}" == "cluster" ]] && openstack coe cluster show "${resource_name}" >/dev/null 2>&1; then
+    echo "Cluster ${resource_name} should not have been created after synchronous rejection"
+    exit 1
+  fi
+  if [[ "${resource_type}" == "template" ]] && openstack coe cluster template show "${resource_name}" >/dev/null 2>&1; then
+    echo "Cluster template ${resource_name} should not have been created after synchronous rejection"
+    exit 1
+  fi
+}
+
+assert_sync_api_rejection "kube_tag" "cluster" "k8s-invalid-missing-kube-tag-$$" \
+  openstack coe cluster create \
+    --cluster-template "${NO_KUBE_TAG_TEMPLATE_UUID}" \
+    --master-count 1 \
+    --node-count 1 \
+    "k8s-invalid-missing-kube-tag-$$"
+
+assert_sync_api_rejection "kube_tag" "cluster" "k8s-invalid-bad-kube-tag-$$" \
+  openstack coe cluster create \
+    --cluster-template "${NO_KUBE_TAG_TEMPLATE_UUID}" \
+    --master-count 1 \
+    --node-count 1 \
+    --labels kube_tag=not-a-semver \
+    "k8s-invalid-bad-kube-tag-$$"
+
+assert_sync_api_rejection "kube_tag" "template" "${INVALID_TEMPLATE}" \
+  openstack coe cluster template create \
+    --image "${IMAGE_ID}" \
+    --external-network public \
+    --dns-nameserver "${DNS_NAMESERVER}" \
+    --master-lb-enabled \
+    --master-flavor m1.large \
+    --flavor m1.large \
+    --network-driver "${NETWORK_DRIVER}" \
+    --docker-storage-driver overlay2 \
+    --coe kubernetes \
+    --labels kube_tag=not-a-semver \
+    "${INVALID_TEMPLATE}"
+
+cleanup_validation_resources
+NO_KUBE_TAG_TEMPLATE_UUID=""
+trap - EXIT
+
 # Create cluster template
 openstack coe cluster template create \
     --image $(openstack image show ${IMAGE_NAME} -c id -f value) \
