@@ -306,6 +306,11 @@ class TestGenerateCloudControllerManagerConfig:
         ).return_value
         mock_get_openstack_api.url_for.return_value = "http://localhost/v3"
 
+        self.mock_get_external_network_id = mocker.patch(
+            "magnum_cluster_api.utils.neutron.get_external_network_id",
+            return_value="fake-external-network-id",
+        )
+
     def _response_for_cloud_config_secret(self):
         return responses.Response(
             responses.GET,
@@ -358,6 +363,7 @@ class TestGenerateCloudControllerManagerConfig:
             lb-provider=amphorav2
             lb-method=ROUND_ROBIN
             create-monitor=True
+            floating-network-id=fake-external-network-id
             """
         )
 
@@ -384,6 +390,7 @@ class TestGenerateCloudControllerManagerConfig:
             lb-provider=amphora
             lb-method=ROUND_ROBIN
             create-monitor=True
+            floating-network-id=fake-external-network-id
             """
         )
 
@@ -415,6 +422,7 @@ class TestGenerateCloudControllerManagerConfig:
             lb-provider=ovn
             lb-method=SOURCE_IP_PORT
             create-monitor=False
+            floating-network-id=fake-external-network-id
             """
         )
 
@@ -441,6 +449,7 @@ class TestGenerateCloudControllerManagerConfig:
             lb-provider=ovn
             lb-method=SOURCE_IP_PORT
             create-monitor=True
+            floating-network-id=fake-external-network-id
             """
         )
 
@@ -472,6 +481,7 @@ class TestGenerateCloudControllerManagerConfig:
             lb-provider=ovn
             lb-method=SOURCE_IP_PORT
             create-monitor=True
+            floating-network-id=fake-external-network-id
             """
         )
 
@@ -490,6 +500,24 @@ class TestGenerateCloudControllerManagerConfig:
                 utils.generate_cloud_controller_manager_config(
                     self.context, self.pykube_api, self.cluster
                 )
+
+    def test_generate_cloud_controller_manager_config_uses_template_external_network(
+        self, requests_mock
+    ):
+        self.cluster.cluster_template.external_network_id = "external-network-name"
+        self.mock_get_external_network_id.return_value = "resolved-network-uuid"
+
+        with requests_mock as rsps:
+            rsps.add(self._response_for_cloud_config_secret())
+
+            config = utils.generate_cloud_controller_manager_config(
+                self.context, self.pykube_api, self.cluster
+            )
+
+        self.mock_get_external_network_id.assert_called_once_with(
+            self.context, "external-network-name"
+        )
+        assert "floating-network-id=resolved-network-uuid" in config
 
 
 class TestGenerateSystemdProxyConfig:
