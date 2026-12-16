@@ -4,7 +4,7 @@ charts:
     repository:
       url: https://kubernetes.github.io/autoscaler
   - name: openstack-cloud-controller-manager
-    version: 2.35.0
+    version: 2.37.1
     repository:
       url: https://kubernetes.github.io/cloud-provider-openstack
   - name: openstack-cinder-csi
