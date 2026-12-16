@@ -635,8 +635,7 @@ class BaseDriver(driver.Driver):
             )
 
             for machine in machines:
-                instance_uuid = machine.obj["spec"]["providerID"].split("/")[-1]
-                if instance_uuid in nodes_to_remove:
+                if machine.server_id in nodes_to_remove:
                     machine.obj["metadata"].setdefault("annotations", {})
                     machine.obj["metadata"]["annotations"][
                         "cluster.x-k8s.io/delete-machine"

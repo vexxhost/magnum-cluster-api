@@ -2807,3 +2807,87 @@ def test_driver_lazy_client_initialization_and_new(mocker):
     assert drv.rust_driver is mock.sentinel.rust
     mock_pykube.assert_called_once_with()
     mock_rust_cls.assert_called_once_with("magnum-system")
+
+
+@pytest.mark.parametrize(
+    "nodes_to_remove,expected",
+    [
+        ([], []),
+        (["id-ready"], ["ready"]),
+        (["id-failed"], ["failed"]),
+        (["id-ready", "id-failed"], ["failed", "ready"]),
+        (["id-unknown"], []),
+    ],
+)
+def test_resize_cluster_with_machines_without_server(
+    context, mocker, pykube_api, ubuntu_driver, nodes_to_remove, expected
+):
+    mocker.patch("magnum_cluster_api.sync.ClusterLock")
+    mocker.patch("magnum_cluster_api.utils.validate_cluster")
+    mocker.patch.object(ubuntu_driver, "_clear_empty_failure_domains")
+    update = mocker.patch.object(ubuntu_driver, "_update_nodegroup")
+    ubuntu_driver.k8s_api = pykube_api
+    cluster = mocker.Mock(stack_id="kube-abcde")
+    node_group = mocker.Mock()
+    node_group.name = "default-worker"
+
+    def machine(name, **spec):
+        return {
+            "metadata": {"name": name, "namespace": "magnum-system"},
+            "spec": {"infrastructureRef": {"name": name}, **spec},
+        }
+
+    machines = [
+        # The quota is used up, so there is no server
+        machine("refused"),
+        # Cluster API did not get to create it yet
+        machine("new"),
+        # The server exists but it never became active
+        machine("failed"),
+        machine("ready", providerID="openstack:///id-ready"),
+    ]
+    servers = {
+        "refused": {"status": {"instanceState": "ERROR"}},
+        "failed": {"status": {"instanceState": "ERROR", "instanceID": "id-failed"}},
+    }
+    marked = []
+
+    def mark(request):
+        obj = jsonutils.loads(request.body)
+        assert obj["metadata"]["annotations"] == {
+            "cluster.x-k8s.io/delete-machine": "yes"
+        }
+        marked.append(obj["metadata"]["name"])
+        return 200, {}, request.body
+
+    apis = "http://localhost/apis"
+    with responses.RequestsMock(
+        assert_all_requests_are_fired=False,
+        target="pykube.http.KubernetesHTTPAdapter._do_send",
+    ) as rsps:
+        rsps.get(
+            f"{apis}/{objects.Machine.version}/namespaces/magnum-system/machines",
+            json={"items": machines},
+        )
+        rsps.add_callback(
+            responses.PATCH,
+            re.compile(
+                f"{apis}/{objects.Machine.version}/namespaces/magnum-system/machines/"
+            ),
+            callback=mark,
+        )
+        path = "infrastructure.cluster.x-k8s.io/v1alpha1/namespaces/magnum-system"
+        for obj in machines:
+            name = obj["metadata"]["name"]
+            rsps.get(
+                f"{apis}/{path}/openstackservers/{name}",
+                json=servers.get(name, {}),
+                status=200 if name in servers else 404,
+            )
+
+        ubuntu_driver.resize_cluster(
+            context, cluster, None, 1, nodes_to_remove, node_group
+        )
+
+    assert sorted(marked) == expected
+    update.assert_called_once_with(context, cluster, node_group)
