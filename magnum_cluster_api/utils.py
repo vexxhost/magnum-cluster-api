@@ -172,6 +172,14 @@ def generate_cloud_controller_manager_config(
             octavia_lb_algorithm=octavia_lb_algorithm
         )
 
+    # NOTE: Without an explicit floating-network-id, OCCM picks an external
+    #       network on its own whenever more than one is visible to the
+    #       project. Use the same network that is passed to CAPO as
+    #       `externalNetworkId` so both always agree.
+    floating_network_id = neutron.get_external_network_id(
+        ctx, cluster.cluster_template.external_network_id
+    )
+
     return textwrap.dedent(
         f"""\
         [Global]
@@ -185,6 +193,7 @@ def generate_cloud_controller_manager_config(
         lb-provider={octavia_provider}
         lb-method={octavia_lb_algorithm}
         create-monitor={octavia_lb_healthcheck}
+        floating-network-id={floating_network_id}
         """
     )
 
