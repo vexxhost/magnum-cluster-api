@@ -122,7 +122,16 @@ is often accomplished by deploying a driver on each node.
 
    The Octavia provider to configure for the load balancers created by the cluster.
 
-   Default value: Octavia default
+   Default value:
+
+   * Kubernetes API server load balancer: Octavia's default provider (the
+     `provider` field is not set).
+   * Load balancers of Services of type `LoadBalancer`: `amphorav2`.
+
+   The provider has to be enabled in Octavia (`enabled_provider_drivers`).
+   Deployments that only enable `amphora` (for example the Kolla-Ansible
+   default) need to either add `amphorav2` there or set this label to
+   `amphora`.
 
 * `octavia_lb_algorithm`
 
@@ -133,7 +142,7 @@ is often accomplished by deploying a driver on each node.
    It's important to note that the OVN provider supports only the `SOURCE_IP_PORT`
    driver as part of it's [limitations](https://docs.openstack.org/ovn-octavia-provider/latest/admin/driver.html).
 
-   Default value (`amphora` provider): `ROUND_ROBIN`
+   Default value (`amphora` and `amphorav2` providers): `ROUND_ROBIN`
    Default value (`ovn` provider): `SOURCE_IP_PORT`
 
 * `octavia_lb_healthcheck`
