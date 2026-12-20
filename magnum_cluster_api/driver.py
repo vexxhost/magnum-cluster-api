@@ -112,7 +112,14 @@ class BaseDriver(driver.Driver):
         This method is called asynchonously by the Magnum API, therefore it will not be
         blocking the Magnum API.
         """
-        utils.validate_cluster(context, cluster)
+        utils.reject_config_profile_label_overrides(cluster)
+        original_labels = dict(cluster.labels or {})
+        utils.sync_config_profile_labels_from_template(
+            cluster, cluster.cluster_template
+        )
+        if cluster.labels != original_labels:
+            cluster.labels = dict(cluster.labels)
+        utils.validate_cluster(context, cluster, api=self.k8s_api)
 
         # NOTE(mnaser): We want to set the `stack_id` as early as possible to
         #               make sure we can use it in the cluster creation.
@@ -622,7 +629,9 @@ class BaseDriver(driver.Driver):
         This method is called asynchonously by the Magnum API, therefore it will not be
         blocking the Magnum API.
         """
-        utils.validate_cluster(context, cluster, validate_cni_tag_label=False)
+        utils.validate_cluster(
+            context, cluster, validate_cni_tag_label=False, api=self.k8s_api
+        )
         self._clear_empty_failure_domains(cluster)
 
         if nodes_to_remove:
@@ -659,7 +668,9 @@ class BaseDriver(driver.Driver):
         """
         Upgrade a cluster to a new version of Kubernetes.
 
-        The only label that we change during the upgrade is the `kube_tag` label.
+        The only labels that we change during the upgrade are `kube_tag` and
+        kubelet profile selector labels.
+
         Flavors that inherited the current ClusterTemplate's defaults are moved to
         the target ClusterTemplate's flavors so Cluster API can roll existing nodes
         onto them.  Explicit cluster or node group flavor overrides are preserved,
@@ -685,7 +696,9 @@ class BaseDriver(driver.Driver):
         #              we ignore the `nodegroup` parameter and upgrade the entire cluster
         #              at once.
         old_template = getattr(cluster, "cluster_template", None)
-        updated_labels = utils.validate_cluster_upgrade(cluster, cluster_template)
+        updated_labels = utils.validate_cluster_upgrade(
+            cluster, cluster_template, api=self.k8s_api
+        )
 
         old_template_id = cluster.cluster_template_id
         old_labels = dict(cluster.labels or {})
@@ -881,7 +894,17 @@ class BaseDriver(driver.Driver):
         master_count: int | None = None,
         node_count: int | None = None,
     ):
-        utils.validate_cluster(context, cluster, master_count=master_count)
+        utils.reject_config_profile_label_overrides(cluster)
+        has_profile = any(
+            (cluster.labels or {}).get(label)
+            for label in utils.CONFIG_PROFILE_SELECTOR_LABELS
+        )
+        utils.validate_cluster(
+            context,
+            cluster,
+            master_count=master_count,
+            api=self.k8s_api if has_profile else None,
+        )
         utils.validate_cluster_server_group_members_quota(
             context,
             cluster,
@@ -918,7 +941,15 @@ class BaseDriver(driver.Driver):
         max_batch_size,
         nodegroup: magnum_objects.NodeGroup,
     ):
-        utils.validate_cluster_upgrade(cluster, cluster_template)
+        has_profile = any(
+            (cluster_template.labels or {}).get(label)
+            for label in utils.CONFIG_PROFILE_SELECTOR_LABELS
+        )
+        utils.validate_cluster_upgrade(
+            cluster,
+            cluster_template,
+            api=self.k8s_api if has_profile else None,
+        )
 
     def validate_nodegroup_create(
         self,
@@ -986,7 +1017,14 @@ class BaseDriver(driver.Driver):
         cluster_resource = objects.Cluster.for_magnum_cluster(self.k8s_api, cluster)
         cluster_resource.obj["spec"]["topology"]["workers"][
             "machineDeployments"
-        ].append(resources.mutate_machine_deployment(context, cluster, nodegroup))
+        ].append(
+            resources.mutate_machine_deployment(
+                context,
+                cluster,
+                nodegroup,
+                pykube_api=self.k8s_api,
+            )
+        )
 
         utils.kube_apply_patch(cluster_resource)
         self._reconcile_cni_node_sizing(
@@ -1157,6 +1195,7 @@ class BaseDriver(driver.Driver):
                 cluster,
                 nodegroup,
                 cluster_resource.get_machine_deployment_spec(nodegroup.name),
+                pykube_api=self.k8s_api,
             )
 
             if current_md_spec == target_md_spec:
