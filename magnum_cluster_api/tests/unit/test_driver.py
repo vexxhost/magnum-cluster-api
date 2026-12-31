@@ -400,6 +400,7 @@ def test_update_cluster_control_plane_status_waits_for_target_version(
                 "version": "v1.33.12",
                 "replicas": 1,
                 "updatedReplicas": 1,
+                "readyReplicas": 1,
                 "ready": True,
             },
         }
@@ -688,6 +689,7 @@ def test_update_cluster_control_plane_status_allows_missing_kube_tag(
                 "ready": True,
                 "replicas": 1,
                 "updatedReplicas": 1,
+                "readyReplicas": 1,
             },
         }
     )
@@ -720,6 +722,7 @@ def test_update_cluster_control_plane_status_normalizes_leading_v_in_kube_tag(
                 "version": "v1.34.8",
                 "replicas": 1,
                 "updatedReplicas": 1,
+                "readyReplicas": 1,
                 "ready": True,
             },
         }
@@ -731,6 +734,51 @@ def test_update_cluster_control_plane_status_normalizes_leading_v_in_kube_tag(
     ng = ubuntu_driver.update_cluster_control_plane_status(context, cluster_obj)
 
     assert ng.status == fields.ClusterStatus.UPDATE_COMPLETE
+
+
+@pytest.mark.parametrize(
+    "ready_replicas,expected",
+    [
+        (None, fields.ClusterStatus.CREATE_IN_PROGRESS),
+        (1, fields.ClusterStatus.CREATE_IN_PROGRESS),
+        (3, fields.ClusterStatus.CREATE_COMPLETE),
+    ],
+)
+def test_update_cluster_control_plane_status_waits_for_all_nodes(
+    mocker,
+    context,
+    mock_rust_driver,
+    ubuntu_driver,
+    cluster_obj,
+    ready_replicas,
+    expected,
+):
+    cluster_obj.labels = {"kube_tag": "v1.34.8"}
+    cluster_obj.default_ng_master.status = fields.ClusterStatus.CREATE_IN_PROGRESS
+    cluster_obj.default_ng_master.node_count = 3
+    status = {
+        "observedGeneration": 1,
+        "version": "v1.34.8",
+        "replicas": 3,
+        "updatedReplicas": 3,
+        "ready": True,
+    }
+    if ready_replicas is not None:
+        status["readyReplicas"] = ready_replicas
+    mocker.patch(
+        "magnum_cluster_api.resources.get_kubeadm_control_plane",
+        return_value=mocker.Mock(
+            obj={
+                "metadata": {"generation": 1},
+                "spec": {"version": "v1.34.8"},
+                "status": status,
+            }
+        ),
+    )
+
+    ng = ubuntu_driver.update_cluster_control_plane_status(context, cluster_obj)
+
+    assert ng.status == expected
 
 
 def test_cni_only_upgrade_holds_nodegroups_until_cni_ready_or_failed(
