@@ -5,7 +5,7 @@ use crate::{
     },
     cni,
 };
-use k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, LabelSelector};
 use kube::{api::ListParams, Api};
 use maplit::btreemap;
 use pyo3::{create_exception, exceptions::PyException, prelude::*, types::PyDict};
@@ -13,22 +13,36 @@ use pyo3_async_runtimes::tokio::get_runtime;
 use std::collections::HashMap;
 use thiserror::Error;
 
+/// Whether a condition is true.
+///
+/// The conditions of the v1beta1 API keep their last status when Cluster API
+/// loses the connection to a cluster, so they call a dead one healthy.  Only
+/// those of the v1beta2 API become unknown.  Older releases don't have them.
+fn condition_is_true(
+    type_: &str,
+    v1beta2: Option<&Vec<Condition>>,
+    v1beta1: Option<&Vec<Condition>>,
+) -> bool {
+    [v1beta2, v1beta1]
+        .into_iter()
+        .flatten()
+        .find_map(|conditions| conditions.iter().find(|c| c.type_ == type_))
+        .is_some_and(|condition| condition.status == "True")
+}
+
 trait KubeadmControlPlaneExt {
     fn is_ready(&self) -> bool;
 }
 
 impl KubeadmControlPlaneExt for KubeadmControlPlane {
     fn is_ready(&self) -> bool {
-        self.status
-            .as_ref()
-            .and_then(|status| status.conditions.as_ref())
-            .and_then(|conditions| {
-                conditions
-                    .iter()
-                    .find(|condition| condition.type_ == "Available")
-                    .map(|condition| condition.status == "True")
-            })
-            .unwrap_or(false)
+        self.status.as_ref().is_some_and(|status| {
+            condition_is_true(
+                "Available",
+                status.v1beta2.as_ref().and_then(|s| s.conditions.as_ref()),
+                status.conditions.as_ref(),
+            )
+        })
     }
 }
 
@@ -38,16 +52,13 @@ trait MachineExt {
 
 impl MachineExt for Machine {
     fn is_ready(&self) -> bool {
-        self.status
-            .as_ref()
-            .and_then(|status| status.conditions.as_ref())
-            .and_then(|conditions| {
-                conditions
-                    .iter()
-                    .find(|condition| condition.type_ == "NodeHealthy")
-                    .map(|condition| condition.status == "True")
-            })
-            .unwrap_or(false)
+        self.status.as_ref().is_some_and(|status| {
+            condition_is_true(
+                "NodeHealthy",
+                status.v1beta2.as_ref().and_then(|s| s.conditions.as_ref()),
+                status.conditions.as_ref(),
+            )
+        })
     }
 }
 
@@ -254,12 +265,12 @@ impl Monitor {
 mod tests {
     use super::*;
     use crate::cluster_api::{
-        kubeadmcontrolplane::KubeadmControlPlaneStatus,
-        machines::{MachineSpec, MachineStatus},
+        kubeadmcontrolplane::{KubeadmControlPlaneStatus, KubeadmControlPlaneStatusV1beta2},
+        machines::{MachineSpec, MachineStatus, MachineStatusV1beta2},
     };
     use k8s_openapi::{
         api::core::v1::ObjectReference,
-        apimachinery::pkg::apis::meta::v1::{Condition, Time},
+        apimachinery::pkg::apis::meta::v1::Time,
     };
     use kube::api::ObjectMeta;
     use maplit::hashmap;
@@ -280,6 +291,55 @@ mod tests {
                 .collect::<Vec<_>>(),
         )
         .filter(|vec| !vec.is_empty())
+    }
+
+    #[test]
+    fn test_kcp_is_not_ready_when_the_connection_is_down() {
+        let kcp = KubeadmControlPlane {
+            status: Some(KubeadmControlPlaneStatus {
+                conditions: build_conditions(hashmap! {"Available" => "True"}),
+                v1beta2: Some(KubeadmControlPlaneStatusV1beta2 {
+                    conditions: build_conditions(hashmap! {"Available" => "Unknown"}),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        assert_eq!(kcp.is_ready(), false);
+    }
+
+    #[test]
+    fn test_machine_is_not_ready_when_the_connection_is_down() {
+        let machine = Machine {
+            status: Some(MachineStatus {
+                conditions: build_conditions(hashmap! {"NodeHealthy" => "True"}),
+                v1beta2: Some(MachineStatusV1beta2 {
+                    conditions: build_conditions(hashmap! {"NodeHealthy" => "Unknown"}),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        assert_eq!(machine.is_ready(), false);
+    }
+
+    #[test]
+    fn test_v1beta2_condition_wins_when_it_is_healthy() {
+        let machine = Machine {
+            status: Some(MachineStatus {
+                conditions: build_conditions(hashmap! {"NodeHealthy" => "False"}),
+                v1beta2: Some(MachineStatusV1beta2 {
+                    conditions: build_conditions(hashmap! {"NodeHealthy" => "True"}),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        assert_eq!(machine.is_ready(), true);
     }
 
     #[test]
