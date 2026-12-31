@@ -81,6 +81,14 @@ class ClusterAutoscalerHelmRelease:
                 "clusterAPIKubeconfigSecret": f"{self.cluster.stack_id}-kubeconfig",
                 "autoDiscovery": {
                     "clusterName": self.cluster.stack_id,
+                    "namespace": "magnum-system",
+                },
+                # Everything the autoscaler touches on the management cluster
+                # is in one namespace. A ClusterRole would let the autoscaler
+                # of a tenant's cluster read and evict pods everywhere, and
+                # would need Magnum itself to hold those permissions.
+                "rbac": {
+                    "clusterScoped": False,
                 },
                 "image": {
                     "repository": image_repo,
@@ -745,8 +753,8 @@ def mutate_machine_deployment(
             ),
             "capacity.cluster-autoscaler.kubernetes.io/memory": f"{math.ceil(flavor.ram / 1024)}G",
             "capacity.cluster-autoscaler.kubernetes.io/cpu": str(flavor.vcpus),
-            "capacity.cluster-autoscaler.kubernetes.io/ephemeral-disk": str(
-                boot_volume_size
+            "capacity.cluster-autoscaler.kubernetes.io/ephemeral-disk": (
+                f"{boot_volume_size}Gi"
             ),
             "capacity.cluster-autoscaler.kubernetes.io/labels": (
                 f"node-role.kubernetes.io/{node_group.role}=,"

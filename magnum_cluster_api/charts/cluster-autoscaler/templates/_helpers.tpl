@@ -115,6 +115,12 @@ Return the autodiscoveryparameters for clusterapi.
 {{- if .Values.autoDiscovery.clusterName -}}
 {{- print "clusterName=" -}}{{ .Values.autoDiscovery.clusterName }}
 {{- end -}}
+{{- if and .Values.autoDiscovery.clusterName .Values.autoDiscovery.namespace -}}
+{{- print "," -}}
+{{- end -}}
+{{- if .Values.autoDiscovery.namespace -}}
+{{- print "namespace=" -}}{{ .Values.autoDiscovery.namespace }}
+{{- end -}}
 {{- if and .Values.autoDiscovery.clusterName .Values.autoDiscovery.labels -}}
 {{- print "," -}}
 {{- end -}}

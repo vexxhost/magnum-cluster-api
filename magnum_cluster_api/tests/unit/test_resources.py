@@ -19,6 +19,7 @@ import yaml
 from magnum.objects import fields
 from magnum.tests.unit.objects import utils
 from openstack.compute.v2 import flavor as sdk_flavor  # type: ignore
+from oslo_concurrency import processutils  # type: ignore
 
 from magnum_cluster_api import resources
 
@@ -361,3 +362,34 @@ def test_cluster_resource_labels_omit_legacy_cni_label(context):
     )
 
     assert capi_cluster.labels == {"cluster-uuid": cluster.uuid}
+
+
+def test_cluster_autoscaler_only_has_namespaced_permissions(mocker):
+    cluster = mocker.Mock(stack_id="kube-abcde", labels={"kube_tag": "v1.34.8"})
+    release = resources.ClusterAutoscalerHelmRelease(mocker.Mock(), cluster).apply
+
+    manifest, _ = processutils.execute(
+        "helm",
+        "template",
+        "--namespace",
+        release.namespace,
+        release.release_name,
+        release.chart_ref,
+        "--values",
+        "-",
+        process_input=yaml.dump(release.values),
+    )
+    objs = {obj["kind"]: obj for obj in yaml.safe_load_all(manifest) if obj}
+
+    assert "ClusterRole" not in objs
+    assert "ClusterRoleBinding" not in objs
+    assert objs["RoleBinding"]["roleRef"]["kind"] == "Role"
+    assert any(
+        "openstackmachinetemplates" in rule["resources"]
+        for rule in objs["Role"]["rules"]
+    )
+    command = objs["Deployment"]["spec"]["template"]["spec"]["containers"][0]["command"]
+    assert (
+        "--node-group-auto-discovery=clusterapi:"
+        "clusterName=kube-abcde,namespace=magnum-system"
+    ) in command
