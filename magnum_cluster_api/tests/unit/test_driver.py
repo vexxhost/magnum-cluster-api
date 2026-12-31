@@ -2310,7 +2310,7 @@ def test_driver_api_validation_hooks(mocker):
     # Malformed CNI version tag on a template is rejected immediately
     ct_bad_cni_tag = mocker.Mock(
         network_driver="cilium",
-        labels={"kube_tag": "v1.33.12", "cilium_tag": "1.19.0-rc1"},
+        labels={"kube_tag": "v1.32.12", "cilium_tag": "1.19.0-rc1"},
     )
     with pytest.raises(exceptions.InvalidCNITag):
         drv.validate_cluster_template_create(ctx, ct_bad_cni_tag)
@@ -2367,7 +2367,7 @@ def test_driver_api_validation_hooks(mocker):
     drv.validate_nodegroup_create(ctx, cluster, ng)
 
     cilium_ct = mocker.Mock(
-        network_driver="cilium", labels={"kube_tag": "v1.33.12", "cilium_tag": "1.19"}
+        network_driver="cilium", labels={"kube_tag": "v1.32.12", "cilium_tag": "1.19"}
     )
     drv.validate_cluster_upgrade(ctx, cluster, cilium_ct, 1, ng)
 
@@ -2382,7 +2382,7 @@ def test_driver_api_validation_hooks(mocker):
     # Invalid surviving cluster-level CNI pin is rejected synchronously
     cluster.labels = {"kube_tag": "v1.31.0", "cilium_tag": "bad-pin"}
     cilium_auto_ct = mocker.Mock(
-        network_driver="cilium", labels={"kube_tag": "v1.33.12"}
+        network_driver="cilium", labels={"kube_tag": "v1.32.12"}
     )
     with pytest.raises(exceptions.InvalidCNITag):
         drv.validate_cluster_upgrade(ctx, cluster, cilium_auto_ct, 1, ng)

@@ -525,6 +525,32 @@ def _stringify_labels(labels: dict | None) -> dict[str, str]:
     return {k: "" if v is None else str(v) for k, v in (labels or {}).items()}
 
 
+def validate_upgrade_path(cluster: magnum_objects.Cluster, kube_tag: str) -> None:
+    """
+    Refuse the versions that the webhook of Cluster API would refuse.
+
+    The webhook only answers in the conductor, which sets the cluster to
+    `UPDATE_FAILED`.  Like the webhook, this ignores the pre-release and the
+    build of a version.
+    """
+    target = semver.VersionInfo.parse(kube_tag[1:])
+    # NOTE: Older releases did not save the label during an upgrade.
+    for current in (cluster.coe_version, (cluster.labels or {}).get("kube_tag")):
+        try:
+            version = semver.VersionInfo.parse(current.lstrip("v"))
+        except (AttributeError, TypeError, ValueError):
+            continue
+        if (
+            target.to_tuple()[:3] < version.to_tuple()[:3]
+            or target.major != version.major
+            or target.minor > version.minor + 1
+        ):
+            raise mcapi_exceptions.UnsupportedUpgradePath(
+                current=current, target=kube_tag
+            )
+        return
+
+
 def validate_cluster_upgrade(
     cluster: magnum_objects.Cluster,
     cluster_template: magnum_objects.ClusterTemplate,
@@ -542,6 +568,7 @@ def validate_cluster_upgrade(
             )
         )
 
+    validate_upgrade_path(cluster, cluster_template.labels["kube_tag"])
     validate_cni_tag(cluster_template.network_driver, cluster_template.labels)
 
     old_template_labels = getattr(old_template, "labels", None)

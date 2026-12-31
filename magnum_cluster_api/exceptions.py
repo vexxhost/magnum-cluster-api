@@ -80,6 +80,13 @@ class InvalidKubeTag(exception.InvalidParameterValue):
     )
 
 
+class UnsupportedUpgradePath(exception.InvalidParameterValue):
+    message = _(
+        "Cannot change Kubernetes from %(current)s to %(target)s. A cluster can be "
+        "upgraded by one minor version at a time and can't be downgraded."
+    )
+
+
 class InvalidCNITag(exception.InvalidParameterValue):
     message = _(
         "Invalid '%(label)s' label. "
