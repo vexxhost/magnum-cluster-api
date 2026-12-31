@@ -143,3 +143,55 @@ class TestOpenStackCluster:
                 "subnet-id": mock_openstack_cluster.subnet_id,
             },
         }
+
+
+class TestMachineDeploymentIsRolledOut:
+    def _machine_deployment(self, mocker, **status):
+        return objects.MachineDeployment(
+            mocker.Mock(),
+            {
+                "metadata": {"name": "md", "generation": 2},
+                "spec": {
+                    "replicas": 2,
+                    "template": {"spec": {"version": "v1.34.8"}},
+                },
+                "status": {
+                    "phase": "Running",
+                    "observedGeneration": 2,
+                    "replicas": 2,
+                    "updatedReplicas": 2,
+                    "readyReplicas": 2,
+                    **status,
+                },
+            },
+        )
+
+    @pytest.mark.parametrize("version", ["v1.34.8", None])
+    def test_rolled_out(self, mocker, version):
+        assert self._machine_deployment(mocker).is_rolled_out(version)
+
+    @pytest.mark.parametrize(
+        "status",
+        [
+            {"phase": "ScalingUp"},
+            # The controller has not looked at the new spec yet.
+            {"observedGeneration": 1},
+            # A surplus machine is still there.
+            {"replicas": 3},
+            {"updatedReplicas": 1},
+            {"readyReplicas": 1},
+        ],
+    )
+    def test_not_rolled_out(self, mocker, status):
+        md = self._machine_deployment(mocker, **status)
+        assert not md.is_rolled_out("v1.34.8")
+
+    def test_former_version(self, mocker):
+        assert not self._machine_deployment(mocker).is_rolled_out("v1.35.5")
+
+    def test_scaled_to_zero(self, mocker):
+        md = self._machine_deployment(mocker)
+        md.obj["spec"]["replicas"] = 0
+        # Cluster API leaves out the counters that are zero.
+        md.obj["status"] = {"phase": "Running", "observedGeneration": 2}
+        assert md.is_rolled_out("v1.34.8")

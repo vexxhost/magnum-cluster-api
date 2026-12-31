@@ -335,6 +335,7 @@ class BaseDriver(driver.Driver):
         )
 
         ready = kcp_status.get("ready", False)
+        ready_replicas = kcp_status.get("readyReplicas", 0)
         failure_message = kcp_status.get("failureMessage")
 
         updated_replicas = kcp_status.get("updatedReplicas")
@@ -343,7 +344,12 @@ class BaseDriver(driver.Driver):
         if not kcp_gen_current or not version_matches or updated_replicas != replicas:
             nodegroup.status = f"{action}_IN_PROGRESS"
         elif (
-            updated_replicas == replicas and nodegroup.node_count == replicas and ready
+            updated_replicas == replicas
+            and nodegroup.node_count == replicas
+            and ready
+            # `ready` only says that the API server answers, which is the case
+            # from the first control plane node on.
+            and ready_replicas == replicas
         ):
             nodegroup.status = f"{action}_COMPLETE"
         nodegroup.status_reason = failure_message
@@ -1038,16 +1044,16 @@ class BaseDriver(driver.Driver):
                 node_group.save()
                 continue
 
-            md_is_running = (
-                md is not None and md.obj.get("status", {}).get("phase") == "Running"
+            md_is_rolled_out = md is not None and md.is_rolled_out(
+                cluster_resource.obj["spec"]["topology"].get("version")
             )
 
             # NOTE(mnaser): If the node group is in `CREATE_IN_PROGRESS` state, we need to
-            #               wait for the `MachineDeployment` to be hit the `Running` phase
-            #               before we can mark the node group as `CREATE_COMPLETE`.
+            #               wait for all the machines of the `MachineDeployment` to be
+            #               ready before we can mark the node group as `CREATE_COMPLETE`.
             if (
                 node_group.status == fields.ClusterStatus.CREATE_IN_PROGRESS
-                and md_is_running
+                and md_is_rolled_out
             ):
                 node_group.status = fields.ClusterStatus.CREATE_COMPLETE
                 node_group.save()
@@ -1087,11 +1093,13 @@ class BaseDriver(driver.Driver):
 
             # NOTE(mnaser): If the cluster is in `UPDATE_IN_PROGRESS` state, we need to
             #               wait for the `MachineDeployment` to match the desired state
-            #               from the `Cluster` resource and that it is in the `Running`
-            #               phase before we can mark the node group as `UPDATE_COMPLETE`.
+            #               from the `Cluster` resource and for its machines to be ready,
+            #               with the surplus ones gone, before we can mark the node group
+            #               as `UPDATE_COMPLETE`.
             if (
                 node_group.status == fields.ClusterStatus.UPDATE_IN_PROGRESS
-                and md_is_running
+                and md_is_rolled_out
+                and len(machines) == md.obj["spec"]["replicas"]
                 and md.equals_spec(
                     cluster_resource.get_machine_deployment_spec(node_group.name)
                 )

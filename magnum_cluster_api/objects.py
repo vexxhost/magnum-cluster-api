@@ -109,6 +109,29 @@ class MachineDeployment(NamespacedAPIObject):
         except exceptions.MachineDeploymentNotFound:
             return None
 
+    def is_rolled_out(self, version: str | None) -> bool:
+        """Whether the machines are what the current spec asks for.
+
+        The phase alone does not tell: it is still ``Running`` from before the
+        change until the controller has looked at the new spec, and it is also
+        ``Running`` while surplus machines are being removed.
+        """
+        spec = self.obj["spec"]
+        status = self.obj.get("status", {})
+        replicas = spec.get("replicas")
+
+        if status.get("phase") != "Running" or replicas is None:
+            return False
+        if status.get("observedGeneration", 0) < self.obj["metadata"]["generation"]:
+            return False
+        if version and spec["template"]["spec"].get("version") != version:
+            return False
+
+        return all(
+            status.get(field, 0) == replicas
+            for field in ("replicas", "updatedReplicas", "readyReplicas")
+        )
+
     def equals_spec(self, spec: dict) -> bool:
         expected_annotations = spec["metadata"].get("annotations")
         current_annotations = self.obj["spec"]["template"]["metadata"].get(
