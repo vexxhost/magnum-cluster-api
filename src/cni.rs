@@ -440,19 +440,32 @@ pub async fn preflight_cluster_cni(
         .expect("build_cluster_cni sets metadata.name");
     let api: Api<ClusterCni> = Api::namespaced(client.clone(), namespace);
 
-    match api.get_opt(name).await {
-        Ok(Some(remote)) if remote.spec.r#type != desired.spec.r#type => {
+    match api.get(name).await {
+        Ok(remote) if remote.spec.r#type != desired.spec.r#type => {
             Err(CniError::ImmutableTypeChange {
                 existing: remote.spec.r#type,
                 requested: desired.spec.r#type,
             })
         }
         Ok(_) => Ok(()),
-        // kube::Api::get_opt only maps JSON Status NotFound to Ok(None); a
-        // plain-text HTTP 404 means the ClusterCNI CRD itself is not installed.
+        Err(kube::Error::Api(ref err)) if is_missing_object(err) => Ok(()),
         Err(kube::Error::Api(ref err)) if err.code == 404 => Err(CniError::CrdNotInstalled),
         Err(err) => Err(CniError::Kubernetes(err)),
     }
+}
+
+/// Whether a 404 is about the object and not about its resource, which means
+/// that the CRD is not installed.
+///
+/// Only the former names the object in `details`. The reason can't tell them
+/// apart: since Kubernetes 1.38, `kube-apiserver` answers with a JSON `Status`
+/// of reason `NotFound` for an unknown path, too, instead of plain text.
+fn is_missing_object(err: &kube::core::Status) -> bool {
+    err.code == 404
+        && err
+            .details
+            .as_ref()
+            .is_some_and(|details| !details.name.is_empty())
 }
 
 /// Recursively project `value` onto the keys owned by a Kubernetes
@@ -885,8 +898,9 @@ fn format_condition(prefix: &str, reason: &str, message: &str) -> String {
 
 /// Fetch a `ClusterCNI` by name, returning `Ok(None)` for any HTTP 404 —
 /// including both a missing object (`reason: "NotFound"`) and a missing CRD
-/// (where `kube-apiserver` returns a plain-text `404 page not found` body that
-/// `kube::Api::get_opt` does not classify as `NotFound`).
+/// (where `kube-apiserver` before Kubernetes 1.38 returns a plain-text
+/// `404 page not found` body that `kube::Api::get_opt` does not classify as
+/// `NotFound`).
 pub async fn get_cluster_cni_opt(
     api: &Api<ClusterCni>,
     cluster_name: &str,
@@ -1767,6 +1781,46 @@ mod tests {
             handle.await.unwrap();
         }
 
+        #[rstest]
+        #[case::missing_object(
+            json!({
+                "message": "clustercnis.cni.vexxhost.com \"kube-abcde\" not found",
+                "details": {
+                    "name": "kube-abcde",
+                    "group": "cni.vexxhost.com",
+                    "kind": "clustercnis",
+                },
+            }),
+            true
+        )]
+        // The answer of Kubernetes 1.38 and newer for an unknown path.
+        #[case::missing_crd(json!({"message": "404 page not found"}), false)]
+        #[tokio::test]
+        async fn preflight_on_json_404(#[case] fields: Value, #[case] passes: bool) {
+            let (service, mut server) = tower_test::mock::pair::<Request<Body>, Response<Body>>();
+            let client = Client::new(service, "magnum-system");
+            let cluster = sample_cluster("cilium", magnum::ClusterLabels::builder().build());
+            let mut status = status_err(404, "NotFound");
+            status
+                .as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+
+            let handle = tokio::spawn(async move {
+                let (req, send) = server.next_request().await.unwrap();
+                assert_eq!(req.method(), Method::GET);
+                respond_json(send, StatusCode::NOT_FOUND, &status);
+            });
+
+            let result = preflight_cluster_cni(&client, "magnum-system", &cluster, false).await;
+            if passes {
+                result.expect("a missing object should pass");
+            } else {
+                assert!(matches!(result, Err(CniError::CrdNotInstalled)));
+            }
+            handle.await.unwrap();
+        }
+
         #[tokio::test]
         async fn reconcile_existing_skips_calico_without_patching() {
             let (service, mut server) = tower_test::mock::pair::<Request<Body>, Response<Body>>();
@@ -2147,6 +2201,7 @@ mod envtest_tests {
         Config,
     };
     use pretty_assertions::assert_eq;
+    use rstest::rstest;
     use serde::Deserialize;
 
     const NAMESPACE: &str = "magnum-system";
@@ -2200,6 +2255,9 @@ mod envtest_tests {
             ..Default::default()
         };
 
+        preflight_cluster_cni(&client, NAMESPACE, &cilium_cluster, true)
+            .await
+            .expect("preflight should pass before the ClusterCNI exists");
         let created = apply_cluster_cni(&client, NAMESPACE, &cilium_cluster, true)
             .await
             .expect("ClusterCNI CRD should accept Cilium manifest");
@@ -2764,9 +2822,15 @@ mod envtest_tests {
         server.destroy().await.unwrap();
     }
 
+    #[rstest]
+    #[case::plain_text_404("v1.37.0")]
+    #[case::json_404("v1.38.0")]
     #[tokio::test]
-    async fn envtest_missing_clustercni_crd_returns_none() {
-        let environment = envtest::Environment::default();
+    async fn envtest_missing_clustercni_crd_returns_none(#[case] kubernetes_version: &str) {
+        let mut environment = envtest::Environment::default();
+        environment
+            .binary_assets_settings
+            .download_binary_assets_version = Some(kubernetes_version.to_owned());
         let server = environment.create().await.expect("envtest failed to start");
         let kubeconfig = Kubeconfig::from_yaml(server.as_ref()).unwrap();
         let config = Config::from_custom_kubeconfig(kubeconfig, &KubeConfigOptions::default())
